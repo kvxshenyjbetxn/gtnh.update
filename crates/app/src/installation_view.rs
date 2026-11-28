@@ -28,12 +28,12 @@ use crate::i18n::{messages, Messages};
 use crate::logic::{
     format_bytes, group_transfers, pack_name, unresolved_conflicts, InstallWatcher, TransferGroup,
 };
-use crate::rules::{code, rule_row};
+use crate::rules::{code, rule_row, small_button, SELECT_WIDTH};
 use crate::theme::Palette;
 use crate::theme::{color, current_palette, mono_font};
 use crate::ui::{
-    aligned, directory, muted_paragraph, paragraph, pre, primary_button, progress_bar,
-    secondary_button, status_block,
+    aligned, directory, display_path, muted_paragraph, paragraph, pre, primary_button,
+    progress_bar, secondary_button, status_block,
 };
 
 type Items = SearchableVec<SharedString>;
@@ -55,11 +55,19 @@ pub enum InstallEvent {
     Busy(bool),
     /// A newer status was accepted (`onStatus`).
     Status(Option<Arc<Status>>),
-    /// "Configure Prism" was pressed (`onSettings`).
+    /// "Configure Prism" was pressed (`onSettings`); no longer emitted by this view.
+    #[allow(dead_code)]
     Settings,
     /// The request was consumed by preparing or cancelling (Svelte clears the bound `request`).
     RequestConsumed,
 }
+
+/// Second event type of [`InstallationView`] (kept separate so existing `InstallEvent` matches
+/// stay exhaustive): the user picked and validated a Prism instances folder. The parent must
+/// save it (`settings.prism_instances_directory`) and pass it back as `InstallProps::default_parent`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PrismFolderChosen(pub String);
 
 #[derive(Default)]
 struct Derived {
@@ -90,9 +98,14 @@ pub struct InstallationView {
     /// Conflict selects by (list scope, path); created lazily while rendering.
     selects: HashMap<(u8, String), Entity<LabelSelect>>,
     watcher: InstallWatcher,
+    /// The Prism folder dialog is open or being validated.
+    picking_prism: bool,
+    /// The request of the last `prepare`, restored by "Try again".
+    last_request: Option<PreparedRequest>,
 }
 
 impl EventEmitter<InstallEvent> for InstallationView {}
+impl EventEmitter<PrismFolderChosen> for InstallationView {}
 
 pub fn stage_label(m: &Messages, stage: &str) -> &'static str {
     match stage {
@@ -217,6 +230,8 @@ impl InstallationView {
             toggles: HashMap::new(),
             selects: HashMap::new(),
             watcher: InstallWatcher::new(),
+            picking_prism: false,
+            last_request: None,
         }
     }
 
@@ -353,6 +368,7 @@ impl InstallationView {
             return;
         }
         let parent = self.parent();
+        self.last_request = Some(request.clone());
         if matches!(request, PreparedRequest::Client(_))
             && (parent.is_empty() || self.name.is_empty())
         {
@@ -414,6 +430,61 @@ impl InstallationView {
         }
         self.sending = false;
         self.sync_busy(cx);
+        cx.notify();
+    }
+
+    /// Native folder dialog for the Prism instances folder, validated like the settings page does.
+    fn choose_prism(&mut self, cx: &mut Context<Self>) {
+        if self.picking_prism || self.sending {
+            return;
+        }
+        self.picking_prism = true;
+        self.error = None;
+        cx.notify();
+        let backend = self.backend.clone();
+        let title = messages(self.props.language).prism_instances;
+        cx.spawn(async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .pick_folder()
+                .await;
+            let resolved = match picked {
+                Some(handle) => Some(
+                    backend
+                        .instances_directory(handle.path().to_string_lossy().into_owned())
+                        .await,
+                ),
+                None => None,
+            };
+            this.update(cx, |this, cx| {
+                this.picking_prism = false;
+                match resolved {
+                    Some(Ok(path)) => cx.emit(PrismFolderChosen(path)),
+                    Some(Err(error)) => this.error = Some(error),
+                    None => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Try again": resets the failed transaction and hands the last request back for re-preparing.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        let last = self.last_request.clone();
+        self.close(cx);
+        if self.error.is_none() && self.request.is_none() {
+            self.reset_decisions();
+            self.request = last;
+        }
+        cx.notify();
+    }
+
+    fn open_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Err(error) = open::that_detached(display_path(&path)) {
+            self.error = Some(error.to_string());
+        }
         cx.notify();
     }
 
@@ -567,7 +638,7 @@ impl InstallationView {
                             ));
                         } else {
                             for file in &item.files {
-                                row = row.child(code(file.clone()));
+                                row = row.child(code(display_path(file)));
                             }
                         }
                         list = list.child(row);
@@ -590,7 +661,7 @@ impl InstallationView {
                     for item in &added {
                         let mut row = Self::mod_item(p)
                             .child(div().font_weight(FontWeight::BOLD).child(item.name.clone()))
-                            .child(code(item.file.clone()))
+                            .child(code(display_path(&item.file)))
                             .child(
                                 div()
                                     .flex()
@@ -599,7 +670,7 @@ impl InstallationView {
                                     .gap(px(4.))
                                     .text_color(color(p.muted))
                                     .child(format!("{}:", m.mod_source_file))
-                                    .child(code(item.source.clone())),
+                                    .child(code(display_path(&item.source))),
                             );
                         if !item.replaces.is_empty() {
                             row = row.child(div().text_color(color(p.muted)).child(format!(
@@ -641,15 +712,15 @@ impl InstallationView {
             .min_w_0()
             .font_family(mono_font())
             .text_size(px(12.))
-            .child(file.path.clone());
+            .child(display_path(&file.path));
         let row = rule_row(p, narrow).child(path);
         if !file.directory && file.exists && file.conflict == Conflict::Ask {
             let select = self.decision_select(scope, &file.path, window, cx);
             // Select's root is `size_full`; the fixed wrapper keeps the path column wide.
             row.child(
-                div().flex_shrink_0().w(px(130.)).child(
+                div().flex_shrink_0().w(px(SELECT_WIDTH)).child(
                     Select::new(&select)
-                        .w(px(130.))
+                        .w(px(SELECT_WIDTH))
                         .bg(color(p.raised))
                         .border_color(color(p.border))
                         .text_color(color(p.text))
@@ -696,10 +767,7 @@ impl InstallationView {
     ) -> Div {
         let derived = self.derived.clone();
         let language = self.props.language;
-        let mut block = div().flex().flex_col().child(para(format!(
-            "{}: {} · {}: {}",
-            m.transfer_count, derived.files, m.transfer_folders, derived.folders
-        )));
+        let mut block = div().flex().flex_col();
         if notify_empty && entries.is_empty() {
             block = block.child(status_block(p, p.muted).child(m.nothing_to_transfer));
         }
@@ -715,7 +783,7 @@ impl InstallationView {
                 move |_, _, _| {
                     let mut body = div().flex().flex_col();
                     for path in list {
-                        body = body.child(directory(p, path));
+                        body = body.child(directory(p, display_path(&path)));
                     }
                     body
                 },
@@ -764,7 +832,7 @@ impl InstallationView {
                                         .min_w_0()
                                         .font_family(mono_font())
                                         .text_size(px(12.))
-                                        .child(group.path.clone()),
+                                        .child(display_path(&group.path)),
                                 )
                                 .child(this.policy_label(p, text)),
                         );
@@ -801,28 +869,26 @@ impl InstallationView {
                 },
             ));
         }
-        let unanswered = self.unanswered();
-        if unanswered > 0 {
-            block = block.child(muted_p(p, format!("{}: {unanswered}", m.resolve_conflicts)));
-        }
         block
     }
 
-    fn confirm_button(
-        &self,
-        p: &'static Palette,
-        id: &'static str,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let disabled = self.sending || self.unanswered() > 0;
-        aligned(
-            primary_button(id, label, p, disabled)
-                .mt(px(16.))
-                .when(!disabled, |button| {
-                    button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish(cx)))
-                }),
-        )
+    /// Counts line shown before the preview lists.
+    fn preview_header(&self, p: &Palette, m: &Messages) -> Div {
+        div()
+            .mt(px(4.))
+            .mb(px(14.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color(p.text))
+            .child(format!(
+                "{}: {} · {}: {} · {}: {}",
+                m.preview_files,
+                self.derived.files,
+                m.transfer_folders,
+                self.derived.folders,
+                m.preview_conflicts,
+                self.derived.asks.len()
+            ))
     }
 
     fn render_server_preview(
@@ -842,7 +908,8 @@ impl InstallationView {
             .flex_col()
             .child(h3(m.server_preview_title))
             .child(muted_p(p, m.server_folder_label).mb(px(0.)))
-            .child(directory(p, preview.server.clone()));
+            .child(directory(p, display_path(&preview.server)))
+            .child(self.preview_header(p, m));
         if let Some(recovered) = preview.recovered {
             block = block.child(status_block(p, p.muted).child(match recovered {
                 Recovery::RolledBack => m.server_rolled_back,
@@ -878,7 +945,7 @@ impl InstallationView {
                                         .text_size(px(12.))
                                         .child(format!(
                                             "{}{}",
-                                            item.path,
+                                            display_path(&item.path),
                                             if item.directory { "/" } else { "" }
                                         )),
                                 )
@@ -909,7 +976,7 @@ impl InstallationView {
                                         .min_w_0()
                                         .font_family(mono_font())
                                         .text_size(px(12.))
-                                        .child(path.clone()),
+                                        .child(display_path(path)),
                                 )
                                 .child(this.policy_label(p, m.item_add.to_string())),
                         );
@@ -996,11 +1063,11 @@ impl InstallationView {
         }
         block = block
             .child(muted_p(p, m.server_backup_label).mb(px(0.)))
-            .child(directory(p, preview.backup.clone()));
+            .child(directory(p, display_path(&preview.backup)));
         if preview.previous_backup {
             block = block.child(status_block(p, p.muted).child(m.backup_replaced));
         }
-        block.child(self.confirm_button(p, "confirm-server", m.confirm_server_update, cx))
+        block
     }
 
     fn render_client_preview(
@@ -1018,14 +1085,18 @@ impl InstallationView {
         let mut block = div()
             .flex()
             .flex_col()
-            .child(h3(m.transfer_preview))
-            .child(directory(p, preview.destination.clone()))
+            .child(directory(p, display_path(&preview.destination)).mt(px(0.)))
             .child(status_block(p, p.muted).child(m.install_warning))
+            .child(self.preview_header(p, m))
             .child(self.mods_block(p, m, &preview.mods, window, cx));
         if !preview.renames.is_empty() {
             block = block.child(h4(m.rename_title));
             for item in &preview.renames {
-                let mut row = Self::mod_item(p).child(code(format!("{} → {}", item.path, item.to)));
+                let mut row = Self::mod_item(p).child(code(format!(
+                    "{} → {}",
+                    display_path(&item.path),
+                    item.to
+                )));
                 if !item.found {
                     row = row.child(div().text_color(color(p.muted)).child(m.rename_not_found));
                 } else if item.replaces {
@@ -1044,8 +1115,143 @@ impl InstallationView {
             window,
             cx,
         ));
-        block.child(self.confirm_button(p, "confirm-install", m.confirm_installation, cx))
+        block
     }
+}
+
+impl InstallationView {
+    /// Success or failure screen after a finished transaction.
+    fn render_result(
+        &mut self,
+        p: &'static Palette,
+        m: &'static Messages,
+        status: &Status,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let phase = status.phase.as_str();
+        if phase == "completed" {
+            let destination = status.destination.clone().unwrap_or_default();
+            let backup = if status.client {
+                None
+            } else {
+                status
+                    .server_preview
+                    .as_ref()
+                    .map(|preview| preview.backup.clone())
+                    .filter(|backup| !backup.is_empty())
+            };
+            let message = if status.client {
+                m.install_complete
+            } else {
+                m.server_updated
+            };
+            let hint = if status.client {
+                m.prism_ready
+            } else {
+                m.server_done_hint
+            };
+            let info_row = |label: &'static str, value: String| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.))
+                    .mt(px(10.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(150.))
+                            .text_size(px(12.))
+                            .text_color(color(p.muted))
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().child(code(display_path(&value))))
+            };
+            let mut block = div().flex().flex_col().child(
+                status_block(p, p.text)
+                    .mb(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(p.accent))
+                            .child(m.done_title),
+                    )
+                    .child(div().mt(px(6.)).child(message))
+                    .child(div().mt(px(6.)).text_color(color(p.muted)).child(hint)),
+            );
+            block = block.child(info_row(m.destination_label, destination.clone()));
+            if let Some(backup) = &backup {
+                block = block.child(info_row(m.server_backup_label, backup.clone()));
+            }
+            let mut buttons = div().flex().items_center().gap(px(10.)).mt(px(20.));
+            if !destination.is_empty() {
+                buttons = buttons.child(
+                    secondary_button("open-destination", m.open_folder, p, false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_path(destination.clone(), cx)
+                        }),
+                    ),
+                );
+            }
+            if let Some(backup) = backup {
+                buttons = buttons.child(
+                    secondary_button("open-backup", m.open_backup, p, false).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_path(backup.clone(), cx)
+                        }),
+                    ),
+                );
+            }
+            block.child(buttons)
+        } else {
+            let retry_disabled = self.sending;
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    status_block(p, p.danger)
+                        .mb(px(0.))
+                        .child(if status.client {
+                            m.install_failed
+                        } else {
+                            m.server_updated_failed
+                        })
+                        .child(div().mt(px(8.)).child(pre(status.error.clone().unwrap_or_default()))),
+                )
+                .child(action_bar(
+                    p,
+                    None,
+                    primary_button("install-retry", m.try_again, p, retry_disabled).when(
+                        !retry_disabled,
+                        |button| {
+                            button.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
+                            )
+                        },
+                    ),
+                ))
+        }
+    }
+}
+
+/// Bottom-right primary action row, always the last element of the view.
+fn action_bar(p: &Palette, note: Option<String>, button: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(16.))
+        .mt(px(20.))
+        .pt(px(20.))
+        .border_t_1()
+        .border_color(color(p.border))
+        .children(note.map(|text| {
+            div()
+                .text_size(px(12.))
+                .text_color(color(p.muted))
+                .child(text)
+        }))
+        .child(button)
 }
 
 impl Render for InstallationView {
@@ -1070,40 +1276,20 @@ impl Render for InstallationView {
         let close_disabled = working || self.sending;
         let client = status.as_ref().is_none_or(|s| s.client);
 
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(color(p.border))
-            .rounded(px(12.))
-            .p(px(if narrow { 18. } else { 22. }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .mb(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(m.install),
+        let mut card = div().flex().flex_col();
+        if !close_disabled {
+            card = card.child(
+                div().flex().flex_row().justify_end().mb(px(12.)).child(
+                    small_button(
+                        "install-close",
+                        if active { m.cancel_download } else { m.close },
+                        p,
+                        false,
                     )
-                    .child(
-                        secondary_button(
-                            "install-close",
-                            if active { m.cancel_download } else { m.close },
-                            p,
-                            close_disabled,
-                        )
-                        .when(!close_disabled, |button| {
-                            button
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)))
-                        }),
-                    ),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+                ),
             );
+        }
         if let Some(error) = &self.error {
             card = card.child(status_block(p, p.danger).child(error.clone()));
         }
@@ -1112,15 +1298,40 @@ impl Render for InstallationView {
             match request {
                 PreparedRequest::Client(_) => {
                     if self.parent().is_empty() {
-                        let sending = self.sending;
-                        card = card.child(aligned(
-                            secondary_button("configure-prism", m.configure_prism, p, sending)
-                                .when(!sending, |button| {
-                                    button.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(InstallEvent::Settings)
-                                    }))
-                                }),
-                        ));
+                        let blocked = self.sending || self.picking_prism;
+                        card = card.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .px(px(12.))
+                                .py(px(10.))
+                                .mb(px(16.))
+                                .border_1()
+                                .border_color(color(p.border))
+                                .rounded(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(color(p.muted))
+                                        .child(m.prism_folder_missing),
+                                )
+                                .child(
+                                    small_button(
+                                        "choose-prism",
+                                        m.choose_prism_folder,
+                                        p,
+                                        blocked,
+                                    )
+                                    .when(!blocked, |button| {
+                                        button.on_click(cx.listener(
+                                            |this, _: &ClickEvent, _, cx| this.choose_prism(cx),
+                                        ))
+                                    }),
+                                ),
+                        );
                     }
                     let disabled = self.parent().is_empty() || self.name.is_empty() || self.sending;
                     card = card
@@ -1129,9 +1340,12 @@ impl Render for InstallationView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
-                                .my(px(18.))
                                 .text_size(px(12.))
-                                .child(m.new_instance_name)
+                                .child(
+                                    div()
+                                        .text_color(color(p.muted))
+                                        .child(m.instance_name_label),
+                                )
                                 .child(
                                     Input::new(&self.name_input)
                                         .disabled(self.sending)
@@ -1144,20 +1358,26 @@ impl Render for InstallationView {
                                         .text_size(px(14.)),
                                 ),
                         )
-                        .child(aligned(
-                            primary_button("prepare-install", m.prepare_installation, p, disabled)
-                                .when(!disabled, |button| {
+                        .child(action_bar(
+                            p,
+                            None,
+                            primary_button("prepare-install", m.prepare_plan, p, disabled).when(
+                                !disabled,
+                                |button| {
                                     button.on_click(
                                         cx.listener(|this, _: &ClickEvent, _, cx| this.prepare(cx)),
                                     )
-                                }),
+                                },
+                            ),
                         ));
                 }
                 PreparedRequest::Server(server) => {
                     let sending = self.sending;
                     card = card
-                        .child(directory(p, server.server.clone()))
-                        .child(aligned(
+                        .child(directory(p, display_path(&server.server)).mt(px(0.)))
+                        .child(action_bar(
+                            p,
+                            None,
                             primary_button("prepare-server", m.prepare_server_update, p, sending)
                                 .when(!sending, |button| {
                                     button.on_click(
@@ -1182,51 +1402,56 @@ impl Render for InstallationView {
                 progress.as_ref().map_or(0, |pr| pr.total),
             ));
             if let Some(progress) = progress {
-                card = card.child(
-                    muted_p(p, format!("{} / {}", progress.done, progress.total)).mt(px(10.)),
-                );
+                let mut counts = div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .mt(px(10.))
+                    .text_size(px(12.))
+                    .text_color(color(p.muted))
+                    .child(format!("{} / {}", progress.done, progress.total));
+                if progress.total > 0 {
+                    counts = counts.child(format!(
+                        "{}%",
+                        (progress.done.saturating_mul(100) / progress.total).min(100)
+                    ));
+                }
+                card = card.child(counts);
             }
         }
 
         if let Some(status) = &status {
             if phase == "preview" {
+                let mut has_preview = false;
                 if status.preview.is_some() {
+                    has_preview = true;
                     card = card.child(self.render_client_preview(p, m, status, narrow, window, cx));
                 }
                 if !status.client && status.server_preview.is_some() {
+                    has_preview = true;
                     card = card.child(self.render_server_preview(p, m, status, narrow, window, cx));
                 }
-            }
-            if self.request.is_none() {
-                if phase == "completed" {
-                    let destination = status.destination.clone().unwrap_or_default();
-                    if status.client {
-                        card = card
-                            .child(para(m.install_complete))
-                            .child(directory(p, destination))
-                            .child(muted_p(p, m.prism_ready));
+                if has_preview {
+                    let unanswered = self.unanswered();
+                    let disabled = self.sending || unanswered > 0;
+                    let (id, label) = if status.client {
+                        ("confirm-install", m.install_action)
                     } else {
-                        card = card
-                            .child(para(m.server_updated))
-                            .child(directory(p, destination));
-                        if let Some(preview) = &status.server_preview {
-                            card = card
-                                .child(muted_p(p, m.server_backup_label).mb(px(0.)))
-                                .child(directory(p, preview.backup.clone()));
-                        }
-                        card = card.child(muted_p(p, m.server_done_hint));
-                    }
-                } else if phase == "failed" {
-                    card = card.child(
-                        status_block(p, p.danger)
-                            .child(if status.client {
-                                m.install_failed
-                            } else {
-                                m.server_updated_failed
-                            })
-                            .child(pre(status.error.clone().unwrap_or_default())),
-                    );
+                        ("confirm-server", m.confirm_server_update)
+                    };
+                    card = card.child(action_bar(
+                        p,
+                        (unanswered > 0).then(|| format!("{}: {unanswered}", m.conflicts_left)),
+                        primary_button(id, label, p, disabled).when(!disabled, |button| {
+                            button.on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.finish(cx)),
+                            )
+                        }),
+                    ));
                 }
+            }
+            if self.request.is_none() && (phase == "completed" || phase == "failed") {
+                card = card.child(self.render_result(p, m, status, cx));
             }
         }
 

@@ -7,9 +7,13 @@ pub mod transfer;
 
 use std::path::PathBuf;
 
-use gpui::{div, prelude::*, px, Div, ElementId, FontWeight, SharedString, Stateful};
+use gpui::{
+    div, prelude::*, px, Context, Div, ElementId, Entity, SharedString, Stateful, Window,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gtnh_core::Language;
 
+use crate::i18n::Messages;
 use crate::theme::{color, mono_font, Palette};
 
 /// Properties the parent pushes into an editor (`source` is the mods directory for `ModRulesView`).
@@ -66,23 +70,56 @@ pub async fn pick_paths(dialog: rfd::AsyncFileDialog, kind: PickKind) -> Option<
     paths.filter(|list| !list.is_empty())
 }
 
-// --- shared view pieces (CSS: .rule-row, .tag, .remove, .add-form, .picker-actions, h4) ----------
+// --- shared view pieces ------------------------------------------------------------------------
 
-/// `.rule-row`: flex row, 1px top border, 12px vertical padding, min height 48.
-pub fn rule_row(p: &Palette, narrow: bool) -> Div {
+/// Width of every conflict select in the rule lists and the install preview.
+pub const SELECT_WIDTH: f32 = 140.;
+
+/// One list row: 1px top border, min height 44, horizontal padding 12, gap 12.
+pub fn rule_row(p: &Palette, _narrow: bool) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(if narrow { 7. } else { 10. }))
-        .py(px(12.))
-        .min_h(px(48.))
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(6.))
+        .min_h(px(44.))
         .border_t_1()
         .border_color(color(p.border))
 }
 
 /// `.rule-list`.
 pub fn rule_list() -> Div {
-    div().mt(px(20.))
+    div().flex().flex_col().mt(px(4.))
+}
+
+/// Small uppercase caption (10px, muted) above a list.
+pub fn caption(p: &Palette, text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    div()
+        .mt(px(16.))
+        .text_size(px(10.))
+        .text_color(color(p.muted))
+        .child(text.to_uppercase())
+}
+
+/// One short muted hint line (12px).
+pub fn hint(p: &Palette, text: impl Into<SharedString>) -> Div {
+    div()
+        .mt(px(10.))
+        .text_size(px(12.))
+        .text_color(color(p.muted))
+        .child(text.into())
+}
+
+/// Muted "nothing found" line shown when a non-empty search matches no row.
+pub fn nothing_found(p: &Palette, m: &Messages) -> Div {
+    div()
+        .py(px(12.))
+        .px(px(12.))
+        .text_size(px(12.))
+        .text_color(color(p.muted))
+        .child(m.nothing_found)
 }
 
 /// `.tag`.
@@ -121,25 +158,66 @@ pub fn remove_button(id: impl Into<ElementId>, p: &Palette, disabled: bool) -> S
     }
 }
 
-/// `.add-form > .picker-actions`.
-pub fn add_form(p: &Palette) -> Div {
-    div()
-        .mt(px(10.))
-        .pt(px(20.))
-        .border_t_1()
-        .border_color(color(p.border))
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.))
+/// Compact variant of a secondary button for toolbars.
+pub fn small_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    p: &Palette,
+    disabled: bool,
+) -> Stateful<Div> {
+    crate::ui::secondary_button(id, label, p, disabled)
+        .px(px(10.))
+        .py(px(6.))
+        .text_size(px(11.))
 }
 
-/// `h4` heading of a rules block (bold, 14px, margin 0 0 8px).
-pub fn heading(text: impl Into<SharedString>) -> Div {
+/// Toolbar row: bulk buttons on the left, `actions` right-aligned.
+pub fn toolbar(left: Vec<Stateful<Div>>, right: Vec<Stateful<Div>>) -> Div {
     div()
-        .font_weight(FontWeight::BOLD)
-        .mb(px(8.))
-        .child(text.into())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .mt(px(10.))
+        .child(div().flex().items_center().gap(px(8.)).children(left))
+        .child(div().flex().items_center().gap(px(8.)).children(right))
+}
+
+/// Search input state; the parent keeps the lowercase query in sync through the returned event
+/// subscription callback (`on_change`).
+pub fn search_state<T: 'static>(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_change: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+) -> Entity<InputState> {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            let value = input.read(cx).value().to_lowercase();
+            on_change(this, value, cx);
+        }
+    })
+    .detach();
+    input
+}
+
+/// Styled search field (height 32).
+pub fn search_input(p: &Palette, state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .cleanable(true)
+        .bg(color(p.raised))
+        .border_color(color(p.border))
+        .text_color(color(p.text))
+        .rounded(px(8.))
+        .h(px(32.))
+        .px(px(6.))
+        .text_size(px(13.))
+}
+
+/// Case-insensitive substring match; `query` is already lowercase.
+pub fn matches_query(query: &str, text: &str) -> bool {
+    query.is_empty() || text.to_lowercase().contains(query)
 }
 
 /// Monospace `code` text, 12px.
@@ -148,20 +226,4 @@ pub fn code(text: impl Into<SharedString>) -> Div {
         .font_family(mono_font())
         .text_size(px(12.))
         .child(text.into())
-}
-
-/// `.transfer-summary`: "label: <strong>n</strong> / total".
-pub fn summary(label: &str, enabled: usize, total: usize) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .text_size(px(13.))
-        .mb(px(13.))
-        .child(format!("{label}: "))
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .child(enabled.to_string()),
-        )
-        .child(format!(" / {total}"))
 }
