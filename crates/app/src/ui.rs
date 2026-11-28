@@ -119,12 +119,35 @@ pub fn directory(p: &Palette, text: String) -> Div {
         .child(display_path(&text))
 }
 
-/// Path for display: drops the Windows verbatim prefix (`\\?\C:\…` → `C:\…`, `\\?\UNC\h\s` → `\\h\s`).
+/// A path as shown to the user: drops the Windows verbatim prefix added by canonicalization.
 pub fn display_path(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
     } else {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+        path.to_string()
+    }
+}
+
+/// Short name of a source folder: its last component, or the instance folder name when that is
+/// a Prism `.minecraft` / `minecraft` game folder.
+pub fn source_short(path: &str) -> String {
+    let shown = display_path(path);
+    let path = std::path::Path::new(&shown);
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    };
+    match name(path) {
+        Some(last)
+            if last.eq_ignore_ascii_case(".minecraft") || last.eq_ignore_ascii_case("minecraft") =>
+        {
+            path.parent().and_then(name).unwrap_or(last)
+        }
+        Some(last) => last,
+        None => shown.clone(),
     }
 }
 

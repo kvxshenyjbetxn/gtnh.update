@@ -1,5 +1,5 @@
 use crate::{validate_rule_path, Error};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Validate a remembered parent without treating it as an individual game instance.
 pub fn instances_directory(path: &Path) -> Result<String, Error> {
@@ -29,6 +29,27 @@ pub fn source_directory(path: &Path, client: bool) -> Result<String, Error> {
         }
     }
     Ok(root.to_string_lossy().into_owned())
+}
+
+/// Instance folders of a Prism instances directory: subdirectories that contain a `.minecraft`
+/// or `minecraft` directory, sorted case-insensitively by name. Unreadable entries are skipped.
+pub fn prism_instances(instances: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(instances) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir() && [".minecraft", "minecraft"].iter().any(|n| path.join(n).is_dir())
+        })
+        .collect();
+    found.sort_by_cached_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    found
 }
 
 /// Canonicalize both sides so symlinks cannot select files outside the source.
@@ -77,6 +98,20 @@ mod tests {
         assert!(instances_directory(&dir.path().join("missing")).is_err());
         std::fs::write(dir.path().join("file"), "test").unwrap();
         assert!(instances_directory(&dir.path().join("file")).is_err());
+    }
+    #[test]
+    fn prism_instances_lists_sorted_game_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("beta/.minecraft")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Alpha/minecraft")).unwrap();
+        std::fs::create_dir_all(dir.path().join("empty")).unwrap();
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        let names: Vec<_> = prism_instances(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Alpha", "beta"]);
+        assert!(prism_instances(&dir.path().join("missing")).is_empty());
     }
     #[test]
     fn selection_is_relative_and_contained() {

@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, relative, transparent_black, ClickEvent, Context, Div, Entity, FontWeight,
+    div, prelude::*, px, relative, transparent_black, ClickEvent, Context, Div, ElementId, Entity,
+    FontWeight,
     IntoElement, Render, SharedString, Window,
 };
 use gpui_component::{
@@ -19,7 +20,7 @@ use crate::flow::{
     PreparedRequest, UpdateDraft, UpdateStep,
 };
 use crate::i18n::{messages, Messages};
-use crate::installation_view::{stage_label, InstallEvent, InstallProps, InstallationView};
+use crate::installation_view::{InstallEvent, InstallProps, InstallationView};
 use crate::logic::{pack_name, resolve_prism_directory};
 use crate::rules::{
     mods::ModRulesView, renames::renames_valid, renames::RenameRulesView,
@@ -27,10 +28,10 @@ use crate::rules::{
 };
 use crate::theme::{color, mono_font, palette, sync_component_theme, ui_font, Palette};
 use crate::ui::{
-    aligned, card, directory, field, muted_paragraph, paragraph, pre, primary_button, progress_bar,
-    secondary_button, status_block,
+    aligned, card, directory, display_path, field, muted_paragraph, paragraph, primary_button,
+    secondary_button, source_short, status_block,
 };
-use crate::update_section::{step_actions, update_section, SectionProps};
+use crate::update_section::{stepper, StepItem};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -61,6 +62,14 @@ enum PackMethod {
     Local,
 }
 
+/// Inner tabs of the "what to transfer" step.
+#[derive(Clone, Copy, PartialEq)]
+enum InnerTab {
+    Files,
+    Mods,
+    Renames,
+}
+
 type Items = SearchableVec<SharedString>;
 type LabelSelect = SelectState<Items>;
 
@@ -71,6 +80,8 @@ struct ModeState {
     expanded: Option<UpdateStep>,
     pack_method: Option<PackMethod>,
     download_summary: String,
+    /// Selected tab of the transfer step (not persisted).
+    inner_tab: InnerTab,
     transfer: Entity<TransferRulesView>,
     mods: Entity<ModRulesView>,
     /// Client only.
@@ -105,6 +116,10 @@ pub struct AppView {
     default_parent: Option<String>,
     install_busy: bool,
     install_status: Option<Arc<Status>>,
+    /// Revision of the finished installation whose sidebar badge was already seen.
+    acked_revision: Option<u64>,
+    /// Prism instances found in the configured folder (`None` until listed / after invalidation).
+    prism_cache: Option<(String, Vec<PathBuf>)>,
 }
 
 fn slot(mode: Mode) -> usize {
@@ -199,6 +214,7 @@ impl AppView {
                 InstallEvent::Settings => this.switch_tab(Tab::Settings, cx),
                 InstallEvent::RequestConsumed => {}
             }
+            this.ack_finished_install();
             cx.notify();
         })
         .detach();
@@ -231,6 +247,8 @@ impl AppView {
             default_parent: None,
             install_busy: false,
             install_status: None,
+            acked_revision: None,
+            prism_cache: None,
         };
         view.load(window, cx);
         view
@@ -312,6 +330,7 @@ impl AppView {
             expanded: Some(UpdateStep::Source),
             pack_method: None,
             download_summary: String::new(),
+            inner_tab: InnerTab::Files,
             transfer,
             mods,
             renames,
@@ -609,9 +628,11 @@ impl AppView {
         if self.locked() || step.index() > self.modes[slot(mode)].draft.completed {
             return;
         }
-        let collapsing = self.modes[slot(mode)].expanded == Some(step);
         self.act(mode, DraftAction::Open(step));
-        self.modes[slot(mode)].expanded = if collapsing { None } else { Some(step) };
+        self.modes[slot(mode)].expanded = Some(step);
+        if step == UpdateStep::Source {
+            self.prism_cache = None;
+        }
         cx.notify();
     }
 
@@ -684,6 +705,35 @@ impl AppView {
                     None => {}
                 }
                 this.picking = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Selects a Prism instance of the configured folder as the source of the client wizard.
+    fn select_instance(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
+        self.error = None;
+        self.notice = None;
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = backend
+                .source_directory(path.to_string_lossy().into_owned(), true)
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(root) => {
+                        this.set_source(Mode::Client, root);
+                        this.set_install_request(None, cx);
+                        this.changed(cx);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
                 cx.notify();
             })
             .ok();
@@ -879,27 +929,86 @@ impl AppView {
         if let Some(mode) = next.mode() {
             self.last_mode = mode;
         }
+        self.prism_cache = None;
         self.notice = None;
+        self.ack_finished_install();
         cx.notify();
     }
 
-    fn transfer_summary(&self, mode: Mode, m: &Messages) -> String {
-        let counts = format!(
-            "{}: {} · {}: {}",
-            m.enabled_rules,
-            self.rules_of(mode)
+    fn enabled_counts(&self, mode: Mode) -> (usize, usize, usize) {
+        let rules = self.rules_of(mode).iter().filter(|r| r.enabled).count();
+        let mods = self.mods_of(mode).iter().filter(|r| r.enabled).count();
+        let renames = match mode {
+            Mode::Client => self
+                .settings
+                .client_renames
                 .iter()
-                .filter(|rule| rule.enabled)
+                .filter(|r| r.enabled)
                 .count(),
-            m.mods_enabled,
-            self.mods_of(mode)
-                .iter()
-                .filter(|rule| rule.enabled)
-                .count(),
-        );
-        match mode {
-            Mode::Client => counts,
-            Mode::Server => format!("{} · {counts}", m.server_step_summary),
+            Mode::Server => 0,
+        };
+        (rules, mods, renames)
+    }
+
+    /// "N rules · M mods" (plus renames for the client when requested).
+    fn transfer_summary(&self, mode: Mode, m: &Messages, with_renames: bool) -> String {
+        let (rules, mods, renames) = self.enabled_counts(mode);
+        let mut text = format!("{rules} {} · {mods} {}", m.rules_word, m.mods_word);
+        if with_renames && mode == Mode::Client {
+            text.push_str(&format!(" · {renames} {}", m.renames_word));
+        }
+        text
+    }
+
+    /// Step shown in the wizard of `mode`.
+    fn current_step(&self, mode: Mode) -> UpdateStep {
+        let state = &self.modes[slot(mode)];
+        state.expanded.unwrap_or(state.draft.step)
+    }
+
+    /// Mode and outcome of a finished installation: `(mode, succeeded, revision)`.
+    fn finished_install(&self) -> Option<(Mode, bool, u64)> {
+        if self.install_busy {
+            return None;
+        }
+        let status = self.install_status.as_deref()?;
+        let ok = match status.phase.as_str() {
+            "completed" => true,
+            "failed" => false,
+            _ => return None,
+        };
+        let mode = if status.client {
+            Mode::Client
+        } else {
+            Mode::Server
+        };
+        Some((mode, ok, status.revision))
+    }
+
+    /// The sidebar badge of a finished installation disappears once its tab was opened.
+    fn ack_finished_install(&mut self) {
+        if let Some((mode, _, revision)) = self.finished_install() {
+            if self.tab == Tab::of(mode) {
+                self.acked_revision = Some(revision);
+            }
+        }
+    }
+
+    /// Re-lists the Prism instances while the client source step is visible.
+    fn refresh_prism_cache(&mut self) {
+        if !(self.loaded && self.tab == Tab::Client)
+            || self.current_step(Mode::Client) != UpdateStep::Source
+        {
+            return;
+        }
+        match self.settings.prism_instances_directory.clone() {
+            None => self.prism_cache = None,
+            Some(dir) => {
+                if self.prism_cache.as_ref().is_none_or(|(cached, _)| *cached != dir) {
+                    let list = gtnh_core::selection::prism_instances(Path::new(&dir));
+                    self.prism_cache = Some((dir, list));
+                }
+            }
         }
     }
 
@@ -999,6 +1108,7 @@ impl Render for AppView {
         let p = palette(self.settings.theme);
         let m = messages(self.settings.language);
         self.sync_children(window, cx);
+        self.refresh_prism_cache();
         let width = window.viewport_size().width;
         let narrow = width < px(900.);
         let very_narrow = width < px(740.);
@@ -1031,8 +1141,19 @@ impl AppView {
             (Tab::Settings, "⚙", m.settings),
         ];
         let muted = color(p.muted);
+        let save_text: String = if self.saving {
+            m.saving.to_string()
+        } else if self.dirty() {
+            m.unsaved.to_string()
+        } else if let Some(notice) = &self.notice {
+            notice.clone()
+        } else if self.loaded {
+            m.clean.to_string()
+        } else {
+            String::new()
+        };
         let nav = items.into_iter().enumerate().fold(
-            div().flex().flex_col().gap(px(6.)),
+            div().flex().flex_col().gap(px(6.)).mt(px(32.)),
             |nav, (index, (tab, symbol, label))| {
                 let active = self.tab == tab;
                 let blocked = self.picking
@@ -1057,7 +1178,20 @@ impl AppView {
                     })
                     .text_color(if active { color(p.accent) } else { muted })
                     .child(div().w(px(27.)).text_size(px(18.)).child(symbol))
-                    .child(label);
+                    .child(label)
+                    .when_some(self.nav_badge(tab), |el, (text, danger)| {
+                        el.child(
+                            div()
+                                .ml_auto()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(color(p.info))
+                                .text_size(px(11.))
+                                .text_color(color(if danger { p.danger } else { p.accent }))
+                                .child(text),
+                        )
+                    });
                 nav.child(if blocked {
                     button.opacity(0.45)
                 } else {
@@ -1117,14 +1251,6 @@ impl AppView {
                             ),
                     ),
             )
-            .child(
-                paragraph(m.workspace.to_uppercase())
-                    .text_size(px(10.))
-                    .text_color(muted)
-                    .mt(px(48.))
-                    .mx(px(12.))
-                    .mb(px(12.)),
-            )
             .child(nav)
             .child(
                 div()
@@ -1133,7 +1259,15 @@ impl AppView {
                     .text_size(px(11.))
                     .px(px(10.))
                     .py(px(20.))
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .max_h(px(42.))
+                            .overflow_hidden()
+                            .line_height(relative(1.2))
+                            .child(save_text),
+                    ),
             )
     }
 
@@ -1146,48 +1280,47 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let settings_tab = self.tab == Tab::Settings;
-        let mode_label = if self.tab == Tab::Client {
-            m.client
-        } else {
-            m.server
-        };
-        let eyebrow = if settings_tab {
+        let mode = self.current_mode();
+        let pad = px(if narrow { 24. } else { 36. });
+        let title = if settings_tab {
             m.settings.to_string()
         } else {
+            let mode_label = if mode == Mode::Client {
+                m.client
+            } else {
+                m.server
+            };
             format!("{} · {}", m.update_build, mode_label)
         };
-        let heading = if settings_tab {
-            m.settings
-        } else {
-            m.update_build
-        };
+
+        let mut header = div()
+            .w_full()
+            .max_w(px(1120.))
+            .mx_auto()
+            .px(pad)
+            .pt(px(28.))
+            .pb(px(18.))
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.2))
+                    .child(title),
+            );
+        if !settings_tab && self.loaded {
+            header = header.child(
+                div()
+                    .mt(px(18.))
+                    .child(self.render_stepper(p, m, mode, very_narrow, cx)),
+            );
+        }
 
         let mut content = div()
             .w_full()
             .max_w(px(1120.))
             .mx_auto()
-            .px(px(if narrow { 24. } else { 36. }))
-            .pt(px(if narrow { 28. } else { 38. }))
-            .pb(px(if narrow { 28. } else { 30. }))
-            .child(
-                div()
-                    .pb(px(24.))
-                    .child(
-                        paragraph(eyebrow.to_uppercase())
-                            .text_color(color(p.accent))
-                            .text_size(px(10.))
-                            .mb(px(12.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(if very_narrow { 25. } else { 30. }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.2))
-                            .mb(px(14.))
-                            .child(heading),
-                    ),
-            );
-
+            .px(pad)
+            .py(px(24.));
         if self.loading {
             content = content.child(paragraph(m.loading).mb(px(14.)));
         }
@@ -1205,46 +1338,57 @@ impl AppView {
             content = content.child(self.error_block(p, m.error, error.clone(), false, m, cx));
         }
         if settings_tab {
-            if let Some(block) = self.render_install_status(p, m, cx) {
-                content = content.child(block);
-            }
-        }
-
-        if settings_tab {
             content = content.child(self.render_settings(p, m, narrow, cx));
         } else if self.loaded {
-            content = content.child(self.render_wizard(p, m, very_narrow, cx));
+            content = content.child(self.render_step_card(p, m, mode, very_narrow, cx));
         }
 
-        let footer_text: String = if self.saving {
-            m.saving.to_string()
-        } else if self.dirty() {
-            m.unsaved.to_string()
-        } else if let Some(notice) = &self.notice {
-            notice.clone()
-        } else if self.loaded {
-            m.clean.to_string()
-        } else {
-            String::new()
-        };
-        content = content.child(
-            div()
-                .border_t_1()
-                .border_color(color(p.border))
-                .pt(px(20.))
-                .mt(px(24.))
-                .text_size(px(12.))
-                .text_color(color(p.muted))
-                .child(footer_text),
-        );
-
-        div()
-            .id("main")
+        let mut main = div()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .child(content)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .border_b_1()
+                    .border_color(color(p.border))
+                    .child(header),
+            )
+            .child(
+                div()
+                    .id("main")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content),
+            );
+        if !settings_tab && self.loaded {
+            main = main.child(self.render_action_bar(p, m, mode, pad, cx));
+        }
+        main
+    }
+
+    /// Right-aligned sidebar badge of a nav item: `(text, is_error)`.
+    fn nav_badge(&self, tab: Tab) -> Option<(String, bool)> {
+        let mode = tab.mode()?;
+        if self.install_busy {
+            if mode != self.last_mode {
+                return None;
+            }
+            let percent = self
+                .install_status
+                .as_deref()
+                .and_then(|s| s.progress.as_ref())
+                .filter(|progress| progress.total > 0)
+                .map(|progress| format!("{}%", (progress.done * 100 / progress.total).min(100)));
+            return Some((percent.unwrap_or_else(|| "…".to_string()), false));
+        }
+        let (finished_mode, ok, revision) = self.finished_install()?;
+        (finished_mode == mode && self.acked_revision != Some(revision))
+            .then(|| (if ok { "✓" } else { "!" }.to_string(), !ok))
     }
 
     fn error_block(
@@ -1275,267 +1419,401 @@ impl AppView {
         block
     }
 
-    /// The installation block of the Settings tab (progress, completed / failed texts).
-    fn render_install_status(
-        &self,
-        p: &'static Palette,
-        m: &'static Messages,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let status = self.install_status.as_deref();
-        let phase = status.map_or("", |s| s.phase.as_str());
-        if !self.install_busy && phase.is_empty() {
-            return None;
-        }
-        let failed = phase == "failed";
-        let client = status.is_none_or(|s| s.client);
-        let title = if self.install_busy {
-            m.install_in_progress
-        } else if phase == "completed" {
-            if client {
-                m.install_complete
-            } else {
-                m.server_updated
-            }
-        } else if !client {
-            m.server_updated_failed
-        } else {
-            m.install_failed
-        };
-        let mut block = status_block(p, if failed { p.danger } else { p.muted })
-            .child(div().font_weight(FontWeight::BOLD).child(title));
-        match status.and_then(|s| s.progress.as_ref()) {
-            Some(progress) if self.install_busy => {
-                block = block
-                    .child(
-                        paragraph(format!(
-                            "{} · {} / {}",
-                            stage_label(m, progress.stage),
-                            progress.done,
-                            progress.total
-                        ))
-                        .mb(px(14.)),
-                    )
-                    .child(progress_bar(p, progress.done, progress.total).mb(px(14.)));
-            }
-            _ if phase == "preview" => {
-                block = block.child(paragraph(m.transfer_preview).mb(px(14.)));
-            }
-            _ => {}
-        }
-        if phase == "completed" {
-            block = block.child(directory(
-                p,
-                status
-                    .and_then(|s| s.destination.clone())
-                    .unwrap_or_default(),
-            ));
-        }
-        if failed {
-            block = block.child(pre(status
-                .and_then(|s| s.error.clone())
-                .unwrap_or_default()));
-        }
-        let back = secondary_button("install-back", m.back_to_update, p, false)
-            .when(!failed, |button| button.ml(px(10.)))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.switch_tab(Tab::of(this.last_mode), cx)
-            }));
-        Some(block.child(aligned(back)))
-    }
-
     // --- wizard rendering -----------------------------------------------------------------
 
-    fn toggle_handler(
-        cx: &mut Context<Self>,
-        mode: Mode,
-        step: UpdateStep,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static + use<> {
-        let this = cx.weak_entity();
-        move |_, _, cx| {
-            this.update(cx, |this, cx| this.open_step(mode, step, cx))
-                .ok();
-        }
-    }
-
-    fn continue_button(
-        &self,
-        id: (&'static str, usize),
-        mode: Mode,
-        disabled: bool,
-        p: &'static Palette,
-        m: &'static Messages,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        step_actions(p).child(
-            primary_button(id, format!("{} →", m.r#continue), p, disabled)
-                .flex_shrink_0()
-                .when(!disabled, |button| {
-                    button.on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.continue_draft(mode, cx)
-                        }),
-                    )
-                }),
-        )
-    }
-
-    fn render_wizard(
+    fn render_stepper(
         &self,
         p: &'static Palette,
         m: &'static Messages,
+        mode: Mode,
         very_narrow: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mode = self.current_mode();
+        let state = &self.modes[slot(mode)];
+        let client = mode == Mode::Client;
+        let current = self.current_step(mode);
+        let locked = self.locked();
+        let completed = state.draft.completed;
+        let titles = [
+            if client { m.old_build } else { m.server_folder },
+            m.new_build,
+            if client {
+                m.what_to_transfer
+            } else {
+                m.server_changes
+            },
+            m.review_install,
+        ];
+        let summaries = [
+            state
+                .draft
+                .source
+                .as_deref()
+                .map_or_else(|| m.not_chosen.to_string(), source_short),
+            self.pack_summary(mode, m),
+            self.transfer_summary(mode, m, false),
+            if self.install_busy {
+                m.in_progress.to_string()
+            } else {
+                String::new()
+            },
+        ];
+        let steps = titles
+            .into_iter()
+            .zip(summaries)
+            .enumerate()
+            .map(|(index, (title, summary))| {
+                let is_current = current.index() as usize == index;
+                StepItem {
+                    id: ElementId::from(SharedString::from(format!(
+                        "{}-step-{index}",
+                        mode.as_str()
+                    ))),
+                    title: title.into(),
+                    summary,
+                    number: index + 1,
+                    current: is_current,
+                    done: index < completed as usize,
+                    locked: !is_current && (locked || index > completed as usize),
+                }
+            })
+            .collect();
+        let this = cx.weak_entity();
+        stepper(p, steps, very_narrow, move |index| {
+            let this = this.clone();
+            let step = UpdateStep::from_index(index as u8).unwrap_or(UpdateStep::Source);
+            Box::new(move |_, _, cx| {
+                this.update(cx, |this, cx| this.open_step(mode, step, cx))
+                    .ok();
+            })
+        })
+    }
+
+    fn render_action_bar(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        pad: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let index = slot(mode);
+        let state = &self.modes[index];
+        let draft = &state.draft;
+        let step = self.current_step(mode);
+        let locked = self.locked();
+
+        let mut summary = String::new();
+        if let Some(source) = &draft.source {
+            summary = source_short(source);
+        }
+        if let Some(pack) = &draft.pack {
+            if !summary.is_empty() {
+                summary.push_str(" → ");
+            }
+            summary.push_str(&pack_name(pack.label()));
+        }
+        if draft.completed >= 2 {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str(&self.transfer_summary(mode, m, false));
+        }
+
+        let mut buttons = div().flex().flex_row().items_center().gap(px(10.)).flex_none();
+        if step != UpdateStep::Source {
+            let previous =
+                UpdateStep::from_index(step.index().saturating_sub(1)).unwrap_or(UpdateStep::Source);
+            buttons = buttons.child(
+                secondary_button(("back", index), format!("← {}", m.back), p, locked).when(
+                    !locked,
+                    |button| {
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_step(mode, previous, cx)
+                        }))
+                    },
+                ),
+            );
+        }
+        if step != UpdateStep::Review {
+            let disabled = locked
+                || match step {
+                    UpdateStep::Source => draft.source.is_none(),
+                    _ => draft.pack.is_none(),
+                };
+            buttons = buttons.child(
+                primary_button(("next", index), format!("{} →", m.next), p, disabled)
+                    .flex_shrink_0()
+                    .when(!disabled, |button| {
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.continue_draft(mode, cx)
+                        }))
+                    }),
+            );
+        }
+
+        div()
+            .flex_none()
+            .w_full()
+            .border_t_1()
+            .border_color(color(p.border))
+            .bg(color(p.bg))
+            .py(px(14.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1120.))
+                    .mx_auto()
+                    .px(pad)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(color(p.muted))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(summary),
+                    )
+                    .child(buttons),
+            )
+    }
+
+    fn render_step_card(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        very_narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let client = mode == Mode::Client;
+        let step = self.current_step(mode);
+        let (title, hint, body) = match step {
+            UpdateStep::Source => (
+                if client { m.old_build } else { m.server_folder },
+                Some(if client {
+                    m.step_source_hint
+                } else {
+                    m.server_folder_hint
+                }),
+                self.render_source_step(p, m, mode, cx),
+            ),
+            UpdateStep::Pack => (
+                m.new_build,
+                Some(m.step_pack_hint),
+                self.render_pack_step(p, m, mode, very_narrow, cx),
+            ),
+            UpdateStep::Transfer => (
+                if client {
+                    m.what_to_transfer
+                } else {
+                    m.server_changes
+                },
+                client.then_some(m.step_transfer_hint),
+                self.render_transfer_step(p, m, mode, cx),
+            ),
+            UpdateStep::Review => (
+                m.review_install,
+                Some(if client {
+                    m.review_hint
+                } else {
+                    m.server_review_hint
+                }),
+                self.render_review_step(p, m, mode, cx),
+            ),
+        };
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .bg(color(p.panel))
+            .border_1()
+            .border_color(color(p.border))
+            .rounded(px(14.))
+            .p(px(if very_narrow { 18. } else { 24. }))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.2))
+                    .mb(px(6.))
+                    .child(title),
+            );
+        card = match hint {
+            Some(hint) => card.child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(relative(1.5))
+                    .text_color(color(p.muted))
+                    .mb(px(20.))
+                    .child(hint),
+            ),
+            None => card.child(div().mb(px(14.))),
+        };
+        card.child(body)
+    }
+
+    fn render_source_step(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let index = slot(mode);
+        let locked = self.locked();
+        let draft = &self.modes[index].draft;
+        let mut body = div().flex().flex_col();
+        if let Some(path) = &draft.source {
+            body = body.child(directory(p, path.clone()));
+        }
+        body = body.child(aligned(
+            secondary_button(
+                ("pick-source", index),
+                format!("{}…", m.select_source),
+                p,
+                locked,
+            )
+            .when(!locked, |button| {
+                button.on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_source(mode, cx)),
+                )
+            }),
+        ));
+
+        if mode == Mode::Client {
+            if let Some((_, list)) = self.prism_cache.as_ref().filter(|(_, l)| !l.is_empty()) {
+                let muted = color(p.muted);
+                let mut rows = div()
+                    .id("prism-instances")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll();
+                for (row_index, path) in list.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let selected = draft
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| Path::new(source).starts_with(path));
+                    let row = div()
+                        .id(("prism-instance", row_index))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .min_h(px(44.))
+                        .px(px(14.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(color(if selected { p.accent } else { p.border }))
+                        .bg(color(if selected { p.info } else { p.raised }))
+                        .child(div().min_w_0().truncate().child(name));
+                    rows = rows.child(if locked {
+                        row.opacity(0.45)
+                    } else {
+                        let path = path.clone();
+                        row.cursor_pointer()
+                            .hover(move |style| style.border_color(muted))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.select_instance(path.clone(), cx)
+                            }))
+                    });
+                }
+                body = body.child(
+                    div()
+                        .mt(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(muted)
+                                .mb(px(8.))
+                                .child(m.prism_builds),
+                        )
+                        .child(rows),
+                );
+            }
+        }
+        body
+    }
+
+    fn render_pack_step(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        _very_narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let index = slot(mode);
         let state = &self.modes[index];
         let locked = self.locked();
-        let draft = &state.draft;
-        let client = mode == Mode::Client;
-        let section = |step: UpdateStep| -> (ElementIdOwned, bool) {
-            (
-                ElementIdOwned(format!("{}-step-{}", mode.as_str(), step.index())),
-                state.expanded == Some(step),
-            )
-        };
+        let method = state.pack_method.unwrap_or(PackMethod::Download);
+        let muted = color(p.muted);
 
-        // 1. Old build / server folder.
-        let (id, expanded) = section(UpdateStep::Source);
-        let mut source = div().flex().flex_col();
-        if !client {
-            source = source.child(muted_paragraph(p, m.server_folder_hint).mb(px(14.)));
-        }
-        if let Some(path) = &draft.source {
-            source = source.child(directory(p, path.clone()));
-        }
-        source = source
-            .child(aligned(
-                secondary_button(
-                    ("pick-source", index),
-                    format!("{}…", m.select_source),
-                    p,
-                    locked,
-                )
-                .when(!locked, |button| {
-                    button.on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_source(mode, cx)),
-                    )
-                }),
-            ))
-            .child(self.continue_button(
-                ("continue-source", index),
-                mode,
-                locked || draft.source.is_none(),
-                p,
-                m,
-                cx,
-            ));
-        let source_section = update_section(
-            p,
-            SectionProps {
-                id: id.into(),
-                number: 1,
-                title: if client { m.old_build } else { m.server_folder }.into(),
-                summary: draft
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| m.select_first.to_string()),
-                expanded,
-                locked,
-                locked_reason: None,
-                very_narrow,
-            },
-            Self::toggle_handler(cx, mode, UpdateStep::Source),
-            expanded.then_some(source),
-        );
-
-        // 2. New build.
-        let (id, expanded) = section(UpdateStep::Pack);
-        let pack_locked = locked || draft.completed < 1;
-        let method_button = |kind: PackMethod,
-                             name: &'static str,
-                             symbol: &'static str,
-                             text: &'static str,
-                             cx: &mut Context<Self>| {
-            let selected = state.pack_method == Some(kind);
-            let button = div()
+        let segment = |kind: PackMethod,
+                       name: &'static str,
+                       label: &'static str,
+                       cx: &mut Context<Self>| {
+            let selected = method == kind;
+            let el = div()
                 .id((name, index))
                 .flex_1()
                 .min_w_0()
-                .p(px(22.))
-                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
                 .border_1()
-                .border_color(if selected {
-                    color(p.accent)
-                } else {
-                    color(p.border)
-                })
-                .bg(if selected {
-                    color(p.info)
-                } else {
-                    color(p.raised)
-                })
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(16.))
-                        .mb(px(8.))
-                        .child(format!("{symbol} {}", name_label(m, kind))),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(relative(1.8))
-                        .text_color(color(p.muted))
-                        .child(text),
-                );
+                .border_color(color(if selected { p.accent } else { p.raised }))
+                .when(selected, |el| el.bg(color(p.info)))
+                .text_size(px(13.))
+                .text_color(color(if selected { p.accent } else { p.text }))
+                .child(label);
             if locked {
-                button.opacity(0.45)
+                el.opacity(0.45)
             } else {
-                let muted = color(p.muted);
-                button
-                    .cursor_pointer()
-                    .hover(move |style| style.border_color(muted))
+                el.cursor_pointer()
+                    .when(!selected, |el| el.hover(move |style| style.border_color(muted)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.modes[index].pack_method = Some(kind);
                         cx.notify();
                     }))
             }
         };
-        let mut methods = div().flex().gap(px(14.));
-        methods = if very_narrow {
-            methods.flex_col()
-        } else {
-            methods.flex_row()
-        };
-        methods = methods
-            .child(method_button(
+        let methods = div()
+            .flex()
+            .flex_row()
+            .h(px(36.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(p.border))
+            .bg(color(p.raised))
+            .child(segment(
                 PackMethod::Download,
                 "pack-download",
-                "↓",
-                m.download_choice_hint,
+                m.method_download,
                 cx,
             ))
-            .child(method_button(
-                PackMethod::Local,
-                "pack-local",
-                "▤",
-                m.local_choice_hint,
-                cx,
-            ));
+            .child(segment(PackMethod::Local, "pack-local", m.method_local, cx));
+
         let mut pack = div().flex().flex_col().child(methods);
-        match state.pack_method {
-            Some(PackMethod::Download) => {
+        match method {
+            PackMethod::Download => {
                 pack = pack.child(div().mt(px(20.)).child(state.catalog.clone()));
             }
-            Some(PackMethod::Local) => {
-                let picker = |id: &'static str,
-                              label: String,
-                              zip: bool,
-                              cx: &mut Context<Self>| {
-                    let disabled = locked;
-                    secondary_button((id, index), label, p, disabled).when(!disabled, |button| {
+            PackMethod::Local => {
+                let picker = |id: &'static str, label: String, zip: bool, cx: &mut Context<Self>| {
+                    secondary_button((id, index), label, p, locked).when(!locked, |button| {
                         button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.pick_local(mode, zip, cx)
                         }))
@@ -1556,53 +1834,34 @@ impl AppView {
                             cx,
                         )),
                 );
+                if let Some(PackChoice::Local(path)) = &state.draft.pack {
+                    pack = pack.child(directory(p, path.clone()));
+                }
             }
-            None => {}
         }
-        if let Some(choice) = &draft.pack {
-            pack = pack.child(directory(p, choice.label().to_string()));
-        }
-        pack = pack.child(self.continue_button(
-            ("continue-pack", index),
-            mode,
-            locked || draft.pack.is_none(),
-            p,
-            m,
-            cx,
-        ));
-        let pack_section = update_section(
-            p,
-            SectionProps {
-                id: id.into(),
-                number: 2,
-                title: m.new_build.into(),
-                summary: self.pack_summary(mode, m),
-                expanded,
-                locked: pack_locked,
-                locked_reason: (draft.completed < 1).then_some(m.complete_previous),
-                very_narrow,
-            },
-            Self::toggle_handler(cx, mode, UpdateStep::Pack),
-            expanded.then_some(pack),
-        );
+        pack
+    }
 
-        // 3. What to transfer / server changes.
-        let (id, expanded) = section(UpdateStep::Transfer);
-        let transfer_locked = locked || draft.completed < 2;
-        let mut transfer = div().flex().flex_col();
-        if client {
-            transfer = transfer
-                .child(state.transfer.clone())
-                .child(div().mt(px(24.)).child(state.mods.clone()));
-            if let Some(renames) = &state.renames {
-                transfer = transfer.child(div().mt(px(24.)).child(renames.clone()));
-            }
-        } else {
+    fn render_transfer_step(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let index = slot(mode);
+        let state = &self.modes[index];
+        let client = mode == Mode::Client;
+        let (rules, mods, renames) = self.enabled_counts(mode);
+
+        let mut body = div().flex().flex_col();
+        if !client {
             let mut info = div()
                 .flex()
                 .flex_col()
                 .text_size(px(13.))
-                .line_height(relative(1.7));
+                .line_height(relative(1.7))
+                .mb(px(12.));
             for text in [
                 m.server_replaced_info,
                 m.server_kept_info,
@@ -1619,54 +1878,74 @@ impl AppView {
                         .child(div().flex_1().min_w_0().child(text)),
                 );
             }
-            transfer = transfer
-                .child(info)
-                .child(div().mt(px(24.)).child(state.transfer.clone()))
-                .child(div().mt(px(24.)).child(state.mods.clone()));
+            body = body.child(info);
         }
-        transfer = transfer.child(self.continue_button(
-            ("continue-transfer", index),
-            mode,
-            locked || draft.pack.is_none(),
-            p,
-            m,
-            cx,
-        ));
-        let transfer_section = update_section(
-            p,
-            SectionProps {
-                id: id.into(),
-                number: 3,
-                title: if client {
-                    m.what_to_transfer
-                } else {
-                    m.server_changes
-                }
-                .into(),
-                summary: self.transfer_summary(mode, m),
-                expanded,
-                locked: transfer_locked,
-                locked_reason: (draft.completed < 2).then_some(m.complete_previous),
-                very_narrow,
-            },
-            Self::toggle_handler(cx, mode, UpdateStep::Transfer),
-            expanded.then_some(transfer),
-        );
 
-        // 4. Review and install.
-        let (id, expanded) = section(UpdateStep::Review);
-        let review_locked = locked || draft.completed < 3;
-        let enabled_rules = self
-            .rules_of(mode)
-            .iter()
-            .filter(|rule| rule.enabled)
-            .count();
-        let enabled_mods = self
-            .mods_of(mode)
-            .iter()
-            .filter(|rule| rule.enabled)
-            .count();
-        let rows: [(&str, String); 4] = [
+        let mut tabs = vec![
+            (InnerTab::Files, format!("{} · {rules}", m.tab_files)),
+            (
+                InnerTab::Mods,
+                format!("{} · {mods}", if client { m.my_mods } else { m.tab_mods }),
+            ),
+        ];
+        if state.renames.is_some() {
+            tabs.push((InnerTab::Renames, format!("{} · {renames}", m.tab_renames)));
+        }
+        let selected = if tabs.iter().any(|(tab, _)| *tab == state.inner_tab) {
+            state.inner_tab
+        } else {
+            InnerTab::Files
+        };
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .gap(px(24.))
+            .border_b_1()
+            .border_color(color(p.border));
+        for (position, (tab, label)) in tabs.into_iter().enumerate() {
+            let active = tab == selected;
+            let (text, accent) = (color(p.text), color(p.accent));
+            bar = bar.child(
+                div()
+                    .id(("inner-tab", index * 3 + position))
+                    .pb(px(10.))
+                    .border_b_2()
+                    .border_color(if active { accent } else { transparent_black() })
+                    .text_size(px(13.))
+                    .text_color(if active { text } else { color(p.muted) })
+                    .cursor_pointer()
+                    .when(!active, |el| el.hover(move |style| style.text_color(text)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.modes[index].inner_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        let view = match selected {
+            InnerTab::Files => div().child(state.transfer.clone()),
+            InnerTab::Mods => div().child(state.mods.clone()),
+            InnerTab::Renames => match &state.renames {
+                Some(renames) => div().child(renames.clone()),
+                None => div(),
+            },
+        };
+        body.child(bar).child(div().mt(px(16.)).child(view))
+    }
+
+    fn render_review_step(
+        &self,
+        p: &'static Palette,
+        m: &'static Messages,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = &self.modes[slot(mode)];
+        let draft = &state.draft;
+        let client = mode == Mode::Client;
+        let locked = self.locked();
+        let accent = color(p.accent);
+        let rows: [(&str, String, UpdateStep); 3] = [
             (
                 if client {
                     m.install_source
@@ -1675,36 +1954,69 @@ impl AppView {
                 },
                 draft
                     .source
-                    .clone()
+                    .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "—".into()),
+                    .map_or_else(|| "—".to_string(), display_path),
+                UpdateStep::Source,
             ),
-            (m.new_build, self.pack_summary(mode, m)),
-            (m.enabled_rules, enabled_rules.to_string()),
-            (m.mods_enabled, enabled_mods.to_string()),
+            (m.new_build, self.pack_summary(mode, m), UpdateStep::Pack),
+            (
+                if client {
+                    m.what_to_transfer
+                } else {
+                    m.server_changes
+                },
+                self.transfer_summary(mode, m, true),
+                UpdateStep::Transfer,
+            ),
         ];
-        let mut summary = div().flex().flex_col().text_size(px(12.)).mb(px(20.));
-        for (label, value) in rows {
-            let row = div()
-                .flex()
-                .gap(px(if very_narrow { 5. } else { 16. }))
-                .py(px(12.))
-                .border_b_1()
-                .border_color(color(p.border));
-            let row = if very_narrow {
-                row.flex_col()
+        let mut summary = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .bg(color(p.raised))
+            .rounded(px(10.))
+            .p(px(16.))
+            .mb(px(20.))
+            .text_size(px(13.));
+        for (row_index, (label, value, step)) in rows.into_iter().enumerate() {
+            let edit = div()
+                .id(("review-edit", slot(mode) * 3 + row_index))
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(accent)
+                .child(m.change);
+            let edit = if locked {
+                edit.opacity(0.45)
             } else {
-                row.flex_row()
+                edit.cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_step(mode, step, cx)
+                    }))
             };
             summary = summary.child(
-                row.child(
-                    div()
-                        .w(px(110.))
-                        .flex_shrink_0()
-                        .text_color(color(p.muted))
-                        .child(label.to_string()),
-                )
-                .child(div().flex_1().min_w_0().child(value)),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .flex_none()
+                            .text_color(color(p.muted))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(value),
+                    )
+                    .child(edit),
             );
         }
         let mut review = div()
@@ -1720,45 +2032,18 @@ impl AppView {
                 .as_ref()
                 .is_none_or(|s| s.phase != "completed")
         {
-            review =
-                review.child(div().mt(px(16.)).child(aligned(
-                    primary_button("retry-preparation", m.retry_preparation, p, locked).when(
-                        !locked,
-                        |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.continue_from_review(cx)
-                            }))
-                        },
-                    ),
-                )));
+            review = review.child(div().mt(px(16.)).child(aligned(
+                primary_button("retry-preparation", m.retry_preparation, p, locked).when(
+                    !locked,
+                    |button| {
+                        button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.continue_from_review(cx)
+                        }))
+                    },
+                ),
+            )));
         }
-        let review_section = update_section(
-            p,
-            SectionProps {
-                id: id.into(),
-                number: 4,
-                title: m.review_install.into(),
-                summary: if self.install_busy {
-                    m.install_in_progress.to_string()
-                } else if client {
-                    m.review_hint.to_string()
-                } else {
-                    m.server_review_hint.to_string()
-                },
-                expanded,
-                locked: review_locked,
-                locked_reason: (draft.completed < 3).then_some(m.complete_previous),
-                very_narrow,
-            },
-            Self::toggle_handler(cx, mode, UpdateStep::Review),
-            expanded.then_some(review),
-        );
-
-        div()
-            .child(source_section)
-            .child(pack_section)
-            .child(transfer_section)
-            .child(review_section)
+        review
     }
 
     fn render_settings(
@@ -1885,21 +2170,5 @@ impl AppView {
             .child(channel)
             .child(prism_card)
             .child(storage)
-    }
-}
-
-/// Owned element id text for a wizard section.
-struct ElementIdOwned(String);
-
-impl From<ElementIdOwned> for gpui::ElementId {
-    fn from(id: ElementIdOwned) -> Self {
-        gpui::ElementId::from(SharedString::from(id.0))
-    }
-}
-
-fn name_label(m: &Messages, kind: PackMethod) -> &'static str {
-    match kind {
-        PackMethod::Download => m.download,
-        PackMethod::Local => m.already_downloaded,
     }
 }
