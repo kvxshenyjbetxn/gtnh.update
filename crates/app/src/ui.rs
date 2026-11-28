@@ -116,7 +116,16 @@ pub fn directory(p: &Palette, text: String) -> Div {
         .my(px(16.))
         .text_size(px(12.))
         .font_family(mono_font())
-        .child(text)
+        .child(display_path(&text))
+}
+
+/// Path for display: drops the Windows verbatim prefix (`\\?\C:\…` → `C:\…`, `\\?\UNC\h\s` → `\\h\s`).
+pub fn display_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
 }
 
 pub fn field(label: &'static str) -> Div {
