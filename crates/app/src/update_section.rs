@@ -1,6 +1,8 @@
 //! Horizontal stepper of the update wizard.
 
-use gpui::{div, prelude::*, px, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Window,
+};
 
 use crate::theme::{color, Palette};
 

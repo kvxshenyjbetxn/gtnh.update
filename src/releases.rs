@@ -45,10 +45,8 @@ fn version_key(value: &str) -> Option<(Vec<u32>, u8, Vec<u32>)> {
         (3, "")
     } else if let Some(rest) = suffix.strip_prefix("rc") {
         (2, rest)
-    } else if let Some(rest) = suffix.strip_prefix("beta") {
-        (1, rest)
     } else {
-        return None;
+        (1, suffix.strip_prefix("beta")?)
     };
     let numbers = remainder
         .trim_start_matches('-')

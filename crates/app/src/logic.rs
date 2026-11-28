@@ -20,6 +20,21 @@ pub fn pack_name(path: &str) -> String {
     if name.is_empty() { "GTNH" } else { name }.to_string()
 }
 
+/// Human-friendly pack name: `GT_New_Horizons_2.9.1_Java_17-26` -> `GTNH 2.9.1 · Java 17-26`.
+/// Names that do not match the pattern are returned unchanged.
+pub fn pack_display_name(name: &str) -> String {
+    let parsed = name
+        .strip_prefix("GT_New_Horizons_")
+        .and_then(|rest| rest.split_once("_Java_"))
+        .filter(|(version, java)| {
+            !version.is_empty() && !java.is_empty() && !version.contains('_') && !java.contains('_')
+        });
+    match parsed {
+        Some((version, java)) => format!("GTNH {version} · Java {java}"),
+        None => name.to_string(),
+    }
+}
+
 /// Validates the saved Prism instances folder at the point of use; a missing preference has no
 /// filesystem side effects. `validate` is typically `Backend::instances_directory`.
 pub async fn resolve_prism_directory<F, Fut>(
@@ -238,6 +253,23 @@ pub fn downloads_for_artifacts<'a>(
 mod tests {
     use super::*;
     use futures::executor::block_on;
+
+    #[test]
+    fn pack_display_name_formats_known_pattern_only() {
+        assert_eq!(
+            pack_display_name("GT_New_Horizons_2.9.1_Java_17-26"),
+            "GTNH 2.9.1 · Java 17-26"
+        );
+        assert_eq!(
+            pack_display_name("GT_New_Horizons_2.8.0-beta-3_Java_17-25"),
+            "GTNH 2.8.0-beta-3 · Java 17-25"
+        );
+        assert_eq!(pack_display_name("My Pack"), "My Pack");
+        assert_eq!(
+            pack_display_name("GT_New_Horizons_2.9.1"),
+            "GT_New_Horizons_2.9.1"
+        );
+    }
 
     #[test]
     fn pack_names_support_urls_windows_paths_folder_paths_and_uppercase_zip() {

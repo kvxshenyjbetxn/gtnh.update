@@ -10,7 +10,7 @@ use crate::backend::{DownloadState, DownloadStatus};
 use crate::i18n::messages;
 use crate::logic::format_bytes;
 use crate::theme::{color, current_palette, mono_font};
-use crate::ui::{directory, display_path, primary_button, secondary_button, status_block};
+use crate::ui::{primary_button, secondary_button, status_block};
 
 pub(super) fn download_item(
     view: &CatalogView,
@@ -25,7 +25,6 @@ pub(super) fn download_item(
     let muted = color(p.muted);
     let starting = !view.download_ready;
     let cancelling = view.cancelling.contains(&status.id);
-    let confirming = view.confirming.contains(&status.url);
     let id = |kind: &str| SharedString::from(format!("{kind}:{}", status.id));
     let bytes = |value: u64| format_bytes(value, language);
     let percent = status
@@ -51,6 +50,17 @@ pub(super) fn download_item(
             .child(text)
     };
 
+    let title = if artifact.java.starts_with("Java") {
+        format!("{version} · {}", artifact.java)
+    } else {
+        format!("{version} · Java {}", artifact.java)
+    };
+    let file_name = status.url.rsplit('/').next().unwrap_or("").to_string();
+
+    if status.state == DownloadState::Completed {
+        return completed_item(view, artifact, status, title, file_name, cx);
+    }
+
     let mut item = div()
         .flex()
         .flex_col()
@@ -58,20 +68,19 @@ pub(super) fn download_item(
         .border_color(color(p.border))
         .rounded(px(8.))
         .p(px(16.))
-        .mt(px(12.))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .mb(px(6.))
-                .child(format!("{version} · Java {}", artifact.java)),
+                .child(title),
         )
         .child(
             div()
                 .font_family(mono_font())
                 .text_size(px(12.))
                 .mb(px(12.))
-                .child(status.url.rsplit('/').next().unwrap_or("").to_string()),
+                .child(file_name),
         );
 
     match status.state {
@@ -115,82 +124,7 @@ pub(super) fn download_item(
                     ),
                 );
         }
-        DownloadState::Completed => {
-            let can_install = view.props.can_install;
-            let install_disabled = !can_install || starting;
-            let install = artifact.clone();
-            let url = status.url.clone();
-            let selected = view.selected_url.as_deref() == Some(status.url.as_str());
-            let choose = if selected {
-                div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color(p.accent))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(p.accent))
-                    .child(m.selected_tag)
-                    .into_any_element()
-            } else {
-                let choose_url = status.url.clone();
-                primary_button(id("install"), m.select_this_pack, p, install_disabled)
-                    .when(!install_disabled, |button| {
-                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.selected_url = Some(choose_url.clone());
-                            cx.emit(CatalogEvent::Install(install.clone()));
-                            cx.notify();
-                        }))
-                    })
-                    .into_any_element()
-            };
-            let mut row = details().child(choose);
-            if confirming {
-                let delete_url = url.clone();
-                let cancel_url = url.clone();
-                row = row
-                    .child(m.confirm_delete_archive)
-                    .child(
-                        secondary_button(id("delete"), m.delete_archive, p, false).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.delete_archive(delete_url.clone(), cx)
-                            }),
-                        ),
-                    )
-                    .child(
-                        secondary_button(id("keep"), m.cancel_download, p, false).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.confirming.remove(&cancel_url);
-                                cx.notify();
-                            }),
-                        ),
-                    );
-            } else {
-                row = row.child(
-                    secondary_button(id("delete"), m.delete_archive, p, false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.confirming.insert(url.clone());
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
-            item = item
-                .child(message(m.download_complete))
-                .child(directory(p, display_path(&status.path.clone().unwrap_or_default())).mb(px(0.)))
-                .child(row);
-            if !can_install {
-                item = item.child(
-                    div()
-                        .mt(px(10.))
-                        .text_size(px(11.))
-                        .line_height(relative(1.65))
-                        .text_color(muted)
-                        .child(m.install_source_hint),
-                );
-            }
-        }
+        DownloadState::Completed => {}
         DownloadState::Cancelled => {
             item = item.child(message(m.download_cancelled)).child(retry(
                 view,
@@ -222,6 +156,156 @@ pub(super) fn download_item(
         item = item.child(
             status_block(p, p.danger)
                 .mt(px(12.))
+                .mb(px(0.))
+                .child(error.clone()),
+        );
+    }
+    item
+}
+
+fn completed_item(
+    view: &CatalogView,
+    artifact: &Artifact,
+    status: &DownloadStatus,
+    title: String,
+    file_name: String,
+    cx: &mut Context<CatalogView>,
+) -> Div {
+    let p = current_palette(cx);
+    let m = messages(view.props.language);
+    let muted = color(p.muted);
+    let starting = !view.download_ready;
+    let confirming = view.confirming.contains(&status.url);
+    let id = |kind: &str| SharedString::from(format!("{kind}:{}", status.id));
+    let can_install = view.props.can_install;
+    let install_disabled = !can_install || starting;
+    let install = artifact.clone();
+    let url = status.url.clone();
+    let selected = view.selected_url.as_deref() == Some(status.url.as_str());
+    let choose = if selected {
+        div()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(p.accent))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color(p.accent))
+            .child(m.selected_tag)
+            .into_any_element()
+    } else {
+        let choose_url = status.url.clone();
+        primary_button(id("install"), m.select_this_pack, p, install_disabled)
+            .when(!install_disabled, |button| {
+                button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.selected_url = Some(choose_url.clone());
+                    cx.emit(CatalogEvent::Install(install.clone()));
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
+    };
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .flex_none()
+        .child(choose);
+    if confirming {
+        let delete_url = url.clone();
+        let cancel_url = url.clone();
+        actions = actions
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(m.confirm_delete_archive),
+            )
+            .child(
+                secondary_button(id("delete"), m.delete_archive, p, false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.delete_archive(delete_url.clone(), cx),
+                )),
+            )
+            .child(
+                secondary_button(id("keep"), m.cancel_download, p, false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.confirming.remove(&cancel_url);
+                        cx.notify();
+                    },
+                )),
+            );
+    } else {
+        actions = actions.child(
+            secondary_button(id("delete"), m.delete_archive, p, false).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.confirming.insert(url.clone());
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(file_name),
+                ),
+        )
+        .child(actions);
+
+    let mut item = div()
+        .flex()
+        .flex_col()
+        .min_h(px(52.))
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(color(if selected { p.accent } else { p.border }))
+        .bg(color(if selected { p.info } else { p.raised }))
+        .child(row);
+    if !can_install {
+        item = item.child(
+            div()
+                .mt(px(8.))
+                .text_size(px(11.))
+                .line_height(relative(1.65))
+                .text_color(muted)
+                .child(m.install_source_hint),
+        );
+    }
+    if let Some(error) = view.file_errors.get(&status.url).filter(|e| !e.is_empty()) {
+        item = item.child(
+            status_block(p, p.danger)
+                .mt(px(10.))
                 .mb(px(0.))
                 .child(error.clone()),
         );

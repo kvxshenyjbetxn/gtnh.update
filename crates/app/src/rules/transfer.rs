@@ -124,8 +124,9 @@ impl TransferRulesView {
         self.props = props.clone();
         if language_changed {
             let placeholder = messages(props.language).search_placeholder;
-            self.search
-                .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            self.search.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
             self.rebuild_selects(window, cx);
         }
         cx.notify();
@@ -323,17 +324,14 @@ impl Render for TransferRulesView {
                 ),
             ],
             vec![
-                small_button(
-                    "add-file",
-                    format!("+ {}", m.add_file),
-                    p,
-                    picker_disabled,
-                )
-                .when(!picker_disabled, |button| {
-                    button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.pick(false, window, cx)
-                    }))
-                }),
+                small_button("add-file", format!("+ {}", m.add_file), p, picker_disabled).when(
+                    !picker_disabled,
+                    |button| {
+                        button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.pick(false, window, cx)
+                        }))
+                    },
+                ),
                 small_button(
                     "add-folder",
                     format!("+ {}", m.add_folder),
@@ -341,9 +339,9 @@ impl Render for TransferRulesView {
                     picker_disabled,
                 )
                 .when(!picker_disabled, |button| {
-                    button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.pick(true, window, cx)
-                    }))
+                    button.on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.pick(true, window, cx)),
+                    )
                 }),
             ],
         ));
@@ -408,16 +406,15 @@ impl TransferRulesView {
                     .text_size(px(12.))
                     .child(display_path(&rule.path)),
             );
-        let path_label = if disabled {
-            path_label
-        } else {
-            let enabled = rule.enabled;
-            path_label
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.set_enabled(index, !enabled, cx)
-                }))
-        };
+        let path_label =
+            if disabled {
+                path_label
+            } else {
+                let enabled = rule.enabled;
+                path_label.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.set_enabled(index, !enabled, cx),
+                ))
+            };
 
         let mut row = rule_row(p, narrow).child(path_label);
         if rule.custom {

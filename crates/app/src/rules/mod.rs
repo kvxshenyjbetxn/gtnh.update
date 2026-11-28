@@ -7,9 +7,7 @@ pub mod transfer;
 
 use std::path::PathBuf;
 
-use gpui::{
-    div, prelude::*, px, Context, Div, ElementId, Entity, SharedString, Stateful, Window,
-};
+use gpui::{div, prelude::*, px, Context, Div, ElementId, Entity, SharedString, Stateful, Window};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gtnh_core::Language;
 

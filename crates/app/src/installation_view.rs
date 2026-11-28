@@ -2,7 +2,7 @@
 //!
 //! The parent hands over a [`PreparedRequest`] with `set_request`; the entity polls the backend
 //! status (every 500 ms, forever, like the Svelte `onMount` watcher) and reports `busy`, status and
-//! "open settings" through [`InstallEvent`].
+//! request consumption through [`InstallEvent`].
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -55,9 +55,6 @@ pub enum InstallEvent {
     Busy(bool),
     /// A newer status was accepted (`onStatus`).
     Status(Option<Arc<Status>>),
-    /// "Configure Prism" was pressed (`onSettings`); no longer emitted by this view.
-    #[allow(dead_code)]
-    Settings,
     /// The request was consumed by preparing or cancelling (Svelte clears the bound `request`).
     RequestConsumed,
 }
@@ -66,7 +63,6 @@ pub enum InstallEvent {
 /// stay exhaustive): the user picked and validated a Prism instances folder. The parent must
 /// save it (`settings.prism_instances_directory`) and pass it back as `InstallProps::default_parent`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PrismFolderChosen(pub String);
 
 #[derive(Default)]
@@ -1195,11 +1191,9 @@ impl InstallationView {
             }
             if let Some(backup) = backup {
                 buttons = buttons.child(
-                    secondary_button("open-backup", m.open_backup, p, false).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_path(backup.clone(), cx)
-                        }),
-                    ),
+                    secondary_button("open-backup", m.open_backup, p, false).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.open_path(backup.clone(), cx),
+                    )),
                 );
             }
             block.child(buttons)
@@ -1216,7 +1210,11 @@ impl InstallationView {
                         } else {
                             m.server_updated_failed
                         })
-                        .child(div().mt(px(8.)).child(pre(status.error.clone().unwrap_or_default()))),
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .child(pre(status.error.clone().unwrap_or_default())),
+                        ),
                 )
                 .child(action_bar(
                     p,
@@ -1224,9 +1222,8 @@ impl InstallationView {
                     primary_button("install-retry", m.try_again, p, retry_disabled).when(
                         !retry_disabled,
                         |button| {
-                            button.on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
-                            )
+                            button
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)))
                         },
                     ),
                 ))
@@ -1277,12 +1274,16 @@ impl Render for InstallationView {
         let client = status.as_ref().is_none_or(|s| s.client);
 
         let mut card = div().flex().flex_col();
-        if !close_disabled {
+        if !close_disabled && active {
             card = card.child(
                 div().flex().flex_row().justify_end().mb(px(12.)).child(
                     small_button(
                         "install-close",
-                        if active { m.cancel_download } else { m.close },
+                        if phase == "preview" {
+                            m.close
+                        } else {
+                            m.cancel_download
+                        },
                         p,
                         false,
                     )
@@ -1319,17 +1320,12 @@ impl Render for InstallationView {
                                         .child(m.prism_folder_missing),
                                 )
                                 .child(
-                                    small_button(
-                                        "choose-prism",
-                                        m.choose_prism_folder,
-                                        p,
-                                        blocked,
-                                    )
-                                    .when(!blocked, |button| {
-                                        button.on_click(cx.listener(
-                                            |this, _: &ClickEvent, _, cx| this.choose_prism(cx),
-                                        ))
-                                    }),
+                                    small_button("choose-prism", m.choose_prism_folder, p, blocked)
+                                        .when(!blocked, |button| {
+                                            button.on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| this.choose_prism(cx),
+                                            ))
+                                        }),
                                 ),
                         );
                     }
@@ -1410,11 +1406,12 @@ impl Render for InstallationView {
                     .text_size(px(12.))
                     .text_color(color(p.muted))
                     .child(format!("{} / {}", progress.done, progress.total));
-                if progress.total > 0 {
-                    counts = counts.child(format!(
-                        "{}%",
-                        (progress.done.saturating_mul(100) / progress.total).min(100)
-                    ));
+                if let Some(percent) = progress
+                    .done
+                    .saturating_mul(100)
+                    .checked_div(progress.total)
+                {
+                    counts = counts.child(format!("{}%", percent.min(100)));
                 }
                 card = card.child(counts);
             }

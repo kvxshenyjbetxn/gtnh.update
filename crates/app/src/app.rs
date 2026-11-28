@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, relative, transparent_black, ClickEvent, Context, Div, ElementId, Entity,
-    FontWeight,
-    IntoElement, Render, SharedString, Window,
+    FontWeight, IntoElement, Render, SharedString, Window,
 };
 use gpui_component::{
     checkbox::Checkbox,
@@ -20,8 +19,8 @@ use crate::flow::{
     PreparedRequest, UpdateDraft, UpdateStep,
 };
 use crate::i18n::{messages, Messages};
-use crate::installation_view::{InstallEvent, InstallProps, InstallationView};
-use crate::logic::{pack_name, resolve_prism_directory};
+use crate::installation_view::{InstallEvent, InstallProps, InstallationView, PrismFolderChosen};
+use crate::logic::{pack_display_name, pack_name, resolve_prism_directory};
 use crate::rules::{
     mods::ModRulesView, renames::renames_valid, renames::RenameRulesView,
     transfer::TransferRulesView, RulesEvent, RulesProps,
@@ -211,11 +210,18 @@ impl AppView {
             match event {
                 InstallEvent::Busy(busy) => this.install_busy = *busy,
                 InstallEvent::Status(status) => this.install_status = status.clone(),
-                InstallEvent::Settings => this.switch_tab(Tab::Settings, cx),
                 InstallEvent::RequestConsumed => {}
             }
             this.ack_finished_install();
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&installation, |this, _, event: &PrismFolderChosen, cx| {
+            if this.locked() {
+                return;
+            }
+            this.settings.prism_instances_directory = Some(event.0.clone());
+            this.changed(cx);
         })
         .detach();
 
@@ -430,9 +436,14 @@ impl AppView {
                 include_prereleases: self.settings.include_prereleases,
                 can_install: !disabled && state.draft.completed >= 1,
             };
-            state
-                .catalog
-                .update(cx, |view, cx| view.set_props(&catalog, window, cx));
+            let selected_url = match &state.draft.pack {
+                Some(PackChoice::Url(url)) => Some(url.clone()),
+                _ => None,
+            };
+            state.catalog.update(cx, |view, cx| {
+                view.set_props(&catalog, window, cx);
+                view.set_selected_url(selected_url, cx);
+            });
         }
         let parent = (self.settings.prism_instances_directory == self.saved_prism)
             .then(|| self.default_parent.clone())
@@ -999,12 +1010,18 @@ impl AppView {
         if !(self.loaded && self.tab == Tab::Client)
             || self.current_step(Mode::Client) != UpdateStep::Source
         {
+            // Re-list on the next visit, so instances created meanwhile show up.
+            self.prism_cache = None;
             return;
         }
         match self.settings.prism_instances_directory.clone() {
             None => self.prism_cache = None,
             Some(dir) => {
-                if self.prism_cache.as_ref().is_none_or(|(cached, _)| *cached != dir) {
+                if self
+                    .prism_cache
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != dir)
+                {
                     let list = gtnh_core::selection::prism_instances(Path::new(&dir));
                     self.prism_cache = Some((dir, list));
                 }
@@ -1015,7 +1032,7 @@ impl AppView {
     fn pack_summary(&self, mode: Mode, m: &Messages) -> String {
         let state = &self.modes[slot(mode)];
         let selected = match &state.draft.pack {
-            Some(pack) => pack_name(pack.label()),
+            Some(pack) => pack_display_name(&pack_name(pack.label())),
             None => m.pack_not_selected.to_string(),
         };
         [selected, state.download_summary.clone()]
@@ -1308,11 +1325,13 @@ impl AppView {
                     .child(title),
             );
         if !settings_tab && self.loaded {
-            header = header.child(
-                div()
-                    .mt(px(18.))
-                    .child(self.render_stepper(p, m, mode, very_narrow, cx)),
-            );
+            header = header.child(div().mt(px(18.)).child(self.render_stepper(
+                p,
+                m,
+                mode,
+                very_narrow,
+                cx,
+            )));
         }
 
         let mut content = div()
@@ -1511,7 +1530,7 @@ impl AppView {
             if !summary.is_empty() {
                 summary.push_str(" → ");
             }
-            summary.push_str(&pack_name(pack.label()));
+            summary.push_str(&pack_display_name(&pack_name(pack.label())));
         }
         if draft.completed >= 2 {
             if !summary.is_empty() {
@@ -1520,10 +1539,15 @@ impl AppView {
             summary.push_str(&self.transfer_summary(mode, m, false));
         }
 
-        let mut buttons = div().flex().flex_row().items_center().gap(px(10.)).flex_none();
+        let mut buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .flex_none();
         if step != UpdateStep::Source {
-            let previous =
-                UpdateStep::from_index(step.index().saturating_sub(1)).unwrap_or(UpdateStep::Source);
+            let previous = UpdateStep::from_index(step.index().saturating_sub(1))
+                .unwrap_or(UpdateStep::Source);
             buttons = buttons.child(
                 secondary_button(("back", index), format!("← {}", m.back), p, locked).when(
                     !locked,
@@ -1760,36 +1784,36 @@ impl AppView {
         let method = state.pack_method.unwrap_or(PackMethod::Download);
         let muted = color(p.muted);
 
-        let segment = |kind: PackMethod,
-                       name: &'static str,
-                       label: &'static str,
-                       cx: &mut Context<Self>| {
-            let selected = method == kind;
-            let el = div()
-                .id((name, index))
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(color(if selected { p.accent } else { p.raised }))
-                .when(selected, |el| el.bg(color(p.info)))
-                .text_size(px(13.))
-                .text_color(color(if selected { p.accent } else { p.text }))
-                .child(label);
-            if locked {
-                el.opacity(0.45)
-            } else {
-                el.cursor_pointer()
-                    .when(!selected, |el| el.hover(move |style| style.border_color(muted)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.modes[index].pack_method = Some(kind);
-                        cx.notify();
-                    }))
-            }
-        };
+        let segment =
+            |kind: PackMethod, name: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                let selected = method == kind;
+                let el = div()
+                    .id((name, index))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(color(if selected { p.accent } else { p.raised }))
+                    .when(selected, |el| el.bg(color(p.info)))
+                    .text_size(px(13.))
+                    .text_color(color(if selected { p.accent } else { p.text }))
+                    .child(label);
+                if locked {
+                    el.opacity(0.45)
+                } else {
+                    el.cursor_pointer()
+                        .when(!selected, |el| {
+                            el.hover(move |style| style.border_color(muted))
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.modes[index].pack_method = Some(kind);
+                            cx.notify();
+                        }))
+                }
+            };
         let methods = div()
             .flex()
             .flex_row()
@@ -1812,13 +1836,14 @@ impl AppView {
                 pack = pack.child(div().mt(px(20.)).child(state.catalog.clone()));
             }
             PackMethod::Local => {
-                let picker = |id: &'static str, label: String, zip: bool, cx: &mut Context<Self>| {
-                    secondary_button((id, index), label, p, locked).when(!locked, |button| {
-                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.pick_local(mode, zip, cx)
-                        }))
-                    })
-                };
+                let picker =
+                    |id: &'static str, label: String, zip: bool, cx: &mut Context<Self>| {
+                        secondary_button((id, index), label, p, locked).when(!locked, |button| {
+                            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.pick_local(mode, zip, cx)
+                            }))
+                        })
+                    };
                 pack = pack.child(
                     div()
                         .mt(px(20.))
@@ -1959,7 +1984,14 @@ impl AppView {
                     .map_or_else(|| "—".to_string(), display_path),
                 UpdateStep::Source,
             ),
-            (m.new_build, self.pack_summary(mode, m), UpdateStep::Pack),
+            (
+                m.new_build,
+                match &self.modes[slot(mode)].draft.pack {
+                    Some(pack) => pack_display_name(&pack_name(pack.label())),
+                    None => m.pack_not_selected.to_string(),
+                },
+                UpdateStep::Pack,
+            ),
             (
                 if client {
                     m.what_to_transfer
@@ -1989,10 +2021,9 @@ impl AppView {
             let edit = if locked {
                 edit.opacity(0.45)
             } else {
-                edit.cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_step(mode, step, cx)
-                    }))
+                edit.cursor_pointer().on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.open_step(mode, step, cx)),
+                )
             };
             summary = summary.child(
                 div()
@@ -2032,16 +2063,17 @@ impl AppView {
                 .as_ref()
                 .is_none_or(|s| s.phase != "completed")
         {
-            review = review.child(div().mt(px(16.)).child(aligned(
-                primary_button("retry-preparation", m.retry_preparation, p, locked).when(
-                    !locked,
-                    |button| {
-                        button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.continue_from_review(cx)
-                        }))
-                    },
-                ),
-            )));
+            review =
+                review.child(div().mt(px(16.)).child(aligned(
+                    primary_button("retry-preparation", m.retry_preparation, p, locked).when(
+                        !locked,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.continue_from_review(cx)
+                            }))
+                        },
+                    ),
+                )));
         }
         review
     }

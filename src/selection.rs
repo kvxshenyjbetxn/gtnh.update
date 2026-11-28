@@ -41,7 +41,10 @@ pub fn prism_instances(instances: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_dir() && [".minecraft", "minecraft"].iter().any(|n| path.join(n).is_dir())
+            path.is_dir()
+                && [".minecraft", "minecraft"]
+                    .iter()
+                    .any(|n| path.join(n).is_dir())
         })
         .collect();
     found.sort_by_cached_key(|path| {

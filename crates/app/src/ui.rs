@@ -142,7 +142,8 @@ pub fn source_short(path: &str) -> String {
     };
     match name(path) {
         Some(last)
-            if last.eq_ignore_ascii_case(".minecraft") || last.eq_ignore_ascii_case("minecraft") =>
+            if last.eq_ignore_ascii_case(".minecraft")
+                || last.eq_ignore_ascii_case("minecraft") =>
         {
             path.parent().and_then(name).unwrap_or(last)
         }

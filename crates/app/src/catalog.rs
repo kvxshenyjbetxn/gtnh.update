@@ -23,8 +23,8 @@ use crate::backend::{Backend, DownloadState, DownloadStatus};
 use crate::flow::Mode;
 use crate::i18n::{messages, Messages};
 use crate::logic::{downloads_for_artifacts, DownloadTracker};
-use crate::theme::{color, current_palette};
 use crate::rules::caption;
+use crate::theme::{color, current_palette};
 use crate::ui::{muted_paragraph, secondary_button, status_block};
 
 type Items = SearchableVec<SharedString>;
@@ -159,7 +159,6 @@ impl CatalogView {
     }
 
     /// Lets the parent mark which archive is the currently chosen pack (`None` clears it).
-    #[allow(dead_code)]
     pub fn set_selected_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
         if self.selected_url != url {
             self.selected_url = url;
@@ -369,15 +368,13 @@ impl Render for CatalogView {
         let mode = self.mode.as_str();
         let muted = color(p.muted);
 
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .font_weight(FontWeight::NORMAL);
+        let mut root = div().flex().flex_col().font_weight(FontWeight::NORMAL);
 
         // Downloaded / in-progress archives first.
         let mut downloads: Vec<AnyElement> = Vec::new();
         for release in &self.releases {
-            for (artifact, status) in downloads_for_artifacts(&self.statuses, &release.artifacts, mode)
+            for (artifact, status) in
+                downloads_for_artifacts(&self.statuses, &release.artifacts, mode)
             {
                 if status.state == DownloadState::Deleted {
                     continue;
@@ -391,38 +388,39 @@ impl Render for CatalogView {
         if !downloads.is_empty() {
             root = root
                 .child(caption(p, m.downloaded_caption).mt(px(0.)))
-                .child(div().flex().flex_col().children(downloads));
+                .child(div().flex().flex_col().gap(px(8.)).children(downloads));
         }
 
-        root = root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .mt(px(if self.releases.is_empty() && self.error.is_none() {
-                    0.
-                } else {
-                    20.
-                }))
-                .child(caption(p, m.catalog).mt(px(0.)))
-                .child(
-                    secondary_button(
-                        "catalog-refresh",
-                        if self.busy { m.loading } else { m.refresh },
-                        p,
-                        self.busy,
-                    )
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_size(px(11.))
-                    .when(!self.busy, |button| {
-                        button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.refresh(window, cx)
-                        }))
-                    }),
-                ),
-        );
+        root =
+            root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .mt(px(if self.releases.is_empty() && self.error.is_none() {
+                        0.
+                    } else {
+                        20.
+                    }))
+                    .child(caption(p, m.catalog).mt(px(0.)))
+                    .child(
+                        secondary_button(
+                            "catalog-refresh",
+                            if self.busy { m.loading } else { m.refresh },
+                            p,
+                            self.busy,
+                        )
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(11.))
+                        .when(!self.busy, |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.refresh(window, cx)
+                            }))
+                        }),
+                    ),
+            );
         if let Some(error) = &self.error {
             root = root.child(
                 status_block(p, p.danger)
@@ -443,7 +441,12 @@ impl Render for CatalogView {
 
         if !column && !visible.is_empty() {
             let java_hint = SharedString::from(m.java_hint);
-            let head = |text: &'static str| div().text_size(px(10.)).text_color(muted).child(text.to_uppercase());
+            let head = |text: &'static str| {
+                div()
+                    .text_size(px(10.))
+                    .text_color(muted)
+                    .child(text.to_uppercase())
+            };
             root = root.child(
                 div()
                     .flex()

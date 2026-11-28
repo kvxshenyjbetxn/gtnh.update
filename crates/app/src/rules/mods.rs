@@ -145,8 +145,9 @@ impl ModRulesView {
         }
         if self.props.language != props.language {
             let placeholder = messages(props.language).search_placeholder;
-            self.search
-                .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            self.search.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
         }
         self.props = props.clone();
         cx.notify();
@@ -343,49 +344,48 @@ impl Render for ModRulesView {
             list = list.child(row);
         }
 
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .child(hint(p, m.my_mods_hint).mt(px(0.)).mb(px(10.)))
-            .child(search_input(p, &self.search))
-            .child(toolbar(
-                vec![
-                    small_button("mods-enable-all", m.enable_all, p, disabled).when(
-                        !disabled,
-                        |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.set_visible_enabled(true, cx)
-                            }))
-                        },
-                    ),
-                    small_button("mods-disable-all", m.disable_all, p, disabled).when(
-                        !disabled,
-                        |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.set_visible_enabled(false, cx)
-                            }))
-                        },
-                    ),
-                ],
-                vec![
-                    small_button("add-mod", format!("+ {}", m.add_mod), p, disabled).when(
-                        !disabled,
-                        |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick(ModAction::Add, window, cx)
-                            }))
-                        },
-                    ),
-                    small_button("remove-mod", format!("− {}", m.remove_mod), p, disabled).when(
-                        !disabled,
-                        |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick(ModAction::Remove, window, cx)
-                            }))
-                        },
-                    ),
-                ],
-            ));
+        let mut root =
+            div()
+                .flex()
+                .flex_col()
+                .child(hint(p, m.my_mods_hint).mt(px(0.)).mb(px(10.)))
+                .child(search_input(p, &self.search))
+                .child(toolbar(
+                    vec![
+                        small_button("mods-enable-all", m.enable_all, p, disabled).when(
+                            !disabled,
+                            |button| {
+                                button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.set_visible_enabled(true, cx)
+                                }))
+                            },
+                        ),
+                        small_button("mods-disable-all", m.disable_all, p, disabled).when(
+                            !disabled,
+                            |button| {
+                                button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.set_visible_enabled(false, cx)
+                                }))
+                            },
+                        ),
+                    ],
+                    vec![
+                        small_button("add-mod", format!("+ {}", m.add_mod), p, disabled).when(
+                            !disabled,
+                            |button| {
+                                button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.pick(ModAction::Add, window, cx)
+                                }))
+                            },
+                        ),
+                        small_button("remove-mod", format!("− {}", m.remove_mod), p, disabled)
+                            .when(!disabled, |button| {
+                                button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.pick(ModAction::Remove, window, cx)
+                                }))
+                            }),
+                    ],
+                ));
         if !self.query.is_empty() && shown == 0 {
             root = root.child(nothing_found(p, m));
         }
