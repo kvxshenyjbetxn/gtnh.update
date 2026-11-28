@@ -3,23 +3,25 @@
 use std::path::PathBuf;
 
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, EventEmitter, FontWeight, IntoElement, Render,
-    SharedString, Window,
+    div, prelude::*, px, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
+    Render, SharedString, Window,
 };
 use gpui_component::{
     checkbox::Checkbox,
+    input::InputState,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     Disableable as _, IndexPath,
 };
-use gtnh_core::{Conflict, Rule};
+use gtnh_core::{Conflict, Language, Rule};
 
 use super::{
-    add_form, heading, pick_paths, remove_button, rule_list, rule_row, summary, tag, PickKind,
-    RulesEvent, RulesProps,
+    caption, hint, matches_query, nothing_found, pick_paths, remove_button, rule_list, rule_row,
+    search_input, search_state, small_button, tag, toolbar, PickKind, RulesEvent, RulesProps,
+    SELECT_WIDTH,
 };
 use crate::i18n::{messages, Messages};
-use crate::theme::{color, current_palette, mono_font};
-use crate::ui::{muted_paragraph, secondary_button, status_block};
+use crate::theme::{color, current_palette, mono_font, Palette};
+use crate::ui::{display_path, muted_paragraph, status_block};
 
 type Items = SearchableVec<SharedString>;
 type LabelSelect = SelectState<Items>;
@@ -71,7 +73,9 @@ pub struct TransferRulesView {
     selects: Vec<Option<gpui::Entity<LabelSelect>>>,
     props: RulesProps,
     picking: bool,
-    open: bool,
+    search: Entity<InputState>,
+    /// Lowercase search text.
+    query: String,
     error: Option<String>,
     notice: Option<String>,
 }
@@ -79,14 +83,24 @@ pub struct TransferRulesView {
 impl EventEmitter<RulesEvent> for TransferRulesView {}
 
 impl TransferRulesView {
-    pub fn new(server: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(server: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = search_state(
+            messages(Language::Uk).search_placeholder,
+            window,
+            cx,
+            |this: &mut Self, query, cx| {
+                this.query = query;
+                cx.notify();
+            },
+        );
         Self {
             server,
             rules: Vec::new(),
             selects: Vec::new(),
             props: RulesProps::default(),
             picking: false,
-            open: server,
+            search,
+            query: String::new(),
             error: None,
             notice: None,
         }
@@ -109,6 +123,9 @@ impl TransferRulesView {
         let language_changed = self.props.language != props.language;
         self.props = props.clone();
         if language_changed {
+            let placeholder = messages(props.language).search_placeholder;
+            self.search
+                .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
             self.rebuild_selects(window, cx);
         }
         cx.notify();
@@ -171,6 +188,25 @@ impl TransferRulesView {
                 cx.emit(RulesEvent::Changed);
                 cx.notify();
             }
+        }
+    }
+
+    /// Enables or disables every row matching the current search (one `Changed` event).
+    fn set_visible_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.disabled() {
+            return;
+        }
+        let query = self.query.clone();
+        let mut changed = false;
+        for rule in &mut self.rules {
+            if matches_query(&query, &rule.path) && rule.enabled != enabled {
+                rule.enabled = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.emit(RulesEvent::Changed);
+            cx.notify();
         }
     }
 
@@ -253,153 +289,169 @@ impl Render for TransferRulesView {
         let m = messages(self.props.language);
         let narrow = window.viewport_size().width < px(900.);
         let disabled = self.disabled();
-        let no_source = self.props.source.is_empty();
-        let enabled = self.rules.iter().filter(|rule| rule.enabled).count();
+        let picker_disabled = disabled || self.props.source.is_empty();
 
-        let mut root = div().flex().flex_col();
+        let visible: Vec<usize> = (0..self.rules.len())
+            .filter(|index| matches_query(&self.query, &self.rules[*index].path))
+            .collect();
+        let (standard, custom): (Vec<usize>, Vec<usize>) = visible
+            .iter()
+            .copied()
+            .partition(|index| !self.rules[*index].custom);
+
+        let mut root = div().flex().flex_col().font_weight(FontWeight::NORMAL);
         if self.server {
-            root = root
-                .child(heading(m.server_rules_title))
-                .child(muted_paragraph(p, m.server_rules_hint));
+            root = root.child(hint(p, m.server_rules_hint).mt(px(0.)).mb(px(10.)));
         }
-        root = root.child(summary(m.enabled_rules, enabled, self.rules.len()));
+        root = root.child(search_input(p, &self.search)).child(toolbar(
+            vec![
+                small_button("rules-enable-all", m.enable_all, p, disabled).when(
+                    !disabled,
+                    |button| {
+                        button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.set_visible_enabled(true, cx)
+                        }))
+                    },
+                ),
+                small_button("rules-disable-all", m.disable_all, p, disabled).when(
+                    !disabled,
+                    |button| {
+                        button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.set_visible_enabled(false, cx)
+                        }))
+                    },
+                ),
+            ],
+            vec![
+                small_button(
+                    "add-file",
+                    format!("+ {}", m.add_file),
+                    p,
+                    picker_disabled,
+                )
+                .when(!picker_disabled, |button| {
+                    button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.pick(false, window, cx)
+                    }))
+                }),
+                small_button(
+                    "add-folder",
+                    format!("+ {}", m.add_folder),
+                    p,
+                    picker_disabled,
+                )
+                .when(!picker_disabled, |button| {
+                    button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.pick(true, window, cx)
+                    }))
+                }),
+            ],
+        ));
 
-        let mut details = div().child(
-            div()
-                .id("rules-summary")
-                .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(color(p.muted))
-                .py(px(8.))
-                .child(format!(
-                    "{} {}",
-                    if self.open { "▾" } else { "▸" },
-                    m.all_rules
-                ))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open = !this.open;
-                    cx.notify();
-                })),
-        );
-        if self.open {
+        if !self.query.is_empty() && visible.is_empty() {
+            root = root.child(nothing_found(p, m));
+        }
+        if !standard.is_empty() {
             let mut list = rule_list();
-            for (index, rule) in self.rules.iter().enumerate() {
-                let path_label = div()
-                    .id(("rule-path", index))
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Checkbox::new(("rule-enabled", index))
-                            .checked(rule.enabled)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                this.set_enabled(index, *checked, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_family(mono_font())
-                            .text_size(px(12.))
-                            .child(rule.path.clone()),
-                    );
-                let path_label = if disabled {
-                    path_label
-                } else {
-                    let enabled = rule.enabled;
-                    path_label.cursor_pointer().on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.set_enabled(index, !enabled, cx),
-                    ))
-                };
-
-                let mut row = rule_row(p, narrow).child(path_label);
-                if !narrow {
-                    row = row.child(tag(p, if rule.custom { m.custom } else { m.standard }));
-                }
-                if rule.custom {
-                    if let Some(Some(select)) = self.selects.get(index) {
-                        // Select's root is `size_full`, so a fixed, non-shrinking wrapper
-                        // keeps it from eating the path column.
-                        row = row.child(
-                            div().flex_shrink_0().w(px(130.)).child(
-                                Select::new(select)
-                                    .disabled(disabled)
-                                    .bg(color(p.raised))
-                                    .border_color(color(p.border))
-                                    .text_color(color(p.text))
-                                    .rounded(px(8.))
-                                    .w(px(130.))
-                                    .h(px(28.))
-                                    .px(px(6.))
-                                    .py(px(6.))
-                                    .text_size(px(11.)),
-                            ),
-                        );
-                    }
-                    row = row.child(remove_button(("rule-remove", index), p, disabled).when(
-                        !disabled,
-                        |button| {
-                            button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.remove(index, window, cx)
-                            }))
-                        },
-                    ));
-                } else {
-                    let policy = div();
-                    let policy = if narrow { policy } else { policy.w(px(100.)) };
-                    row = row.child(
-                        policy
-                            .flex_shrink_0()
-                            .text_size(px(11.))
-                            .text_color(color(p.muted))
-                            .text_right()
-                            .child(m.replace),
-                    );
-                }
-                list = list.child(row);
+            for index in standard {
+                list = list.child(self.rule_item(index, narrow, disabled, p, m, cx));
             }
-            let picker_disabled = disabled || no_source;
-            details = details.child(list).child(
-                add_form(p)
-                    .child(
-                        secondary_button(
-                            "add-file",
-                            format!("+ {}", m.add_file),
-                            p,
-                            picker_disabled,
-                        )
-                        .when(!picker_disabled, |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick(false, window, cx)
-                            }))
-                        }),
-                    )
-                    .child(
-                        secondary_button(
-                            "add-folder",
-                            format!("+ {}", m.add_folder),
-                            p,
-                            picker_disabled,
-                        )
-                        .when(!picker_disabled, |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick(true, window, cx)
-                            }))
-                        }),
-                    ),
-            );
+            root = root.child(caption(p, m.standard_caption)).child(list);
         }
-        root = root.child(details);
+        if !custom.is_empty() {
+            let mut list = rule_list();
+            for index in custom {
+                list = list.child(self.rule_item(index, narrow, disabled, p, m, cx));
+            }
+            root = root.child(caption(p, m.custom_caption)).child(list);
+        }
         if let Some(error) = &self.error {
             root = root.child(status_block(p, p.danger).mt(px(8.)).child(error.clone()));
         }
         if let Some(notice) = &self.notice {
             root = root.child(muted_paragraph(p, notice.clone()));
         }
-        root.font_weight(FontWeight::NORMAL)
+        root
+    }
+}
+
+impl TransferRulesView {
+    fn rule_item(
+        &self,
+        index: usize,
+        narrow: bool,
+        disabled: bool,
+        p: &'static Palette,
+        m: &'static Messages,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rule = &self.rules[index];
+        let path_label = div()
+            .id(("rule-path", index))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                Checkbox::new(("rule-enabled", index))
+                    .checked(rule.enabled)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.set_enabled(index, *checked, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .font_family(mono_font())
+                    .text_size(px(12.))
+                    .child(display_path(&rule.path)),
+            );
+        let path_label = if disabled {
+            path_label
+        } else {
+            let enabled = rule.enabled;
+            path_label
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_enabled(index, !enabled, cx)
+                }))
+        };
+
+        let mut row = rule_row(p, narrow).child(path_label);
+        if rule.custom {
+            if let Some(Some(select)) = self.selects.get(index) {
+                // Select's root is `size_full`, so a fixed, non-shrinking wrapper
+                // keeps it from eating the path column.
+                row = row.child(
+                    div().flex_shrink_0().w(px(SELECT_WIDTH)).child(
+                        Select::new(select)
+                            .disabled(disabled)
+                            .bg(color(p.raised))
+                            .border_color(color(p.border))
+                            .text_color(color(p.text))
+                            .rounded(px(8.))
+                            .w(px(SELECT_WIDTH))
+                            .h(px(28.))
+                            .px(px(6.))
+                            .py(px(6.))
+                            .text_size(px(11.)),
+                    ),
+                );
+            }
+            row = row.child(remove_button(("rule-remove", index), p, disabled).when(
+                !disabled,
+                |button| {
+                    button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.remove(index, window, cx)
+                    }))
+                },
+            ));
+        } else {
+            row = row.child(tag(p, m.replace));
+        }
+        row
     }
 }
 

@@ -1,6 +1,8 @@
 //! Port of `DownloadItem.svelte`: one download row inside a release.
 
-use gpui::{div, prelude::*, px, relative, ClickEvent, Context, Div, FontWeight, SharedString};
+use gpui::{
+    div, prelude::*, px, relative, ClickEvent, Context, Div, FontWeight, IntoElement, SharedString,
+};
 use gtnh_core::releases::Artifact;
 
 use super::{CatalogEvent, CatalogView};
@@ -8,12 +10,13 @@ use crate::backend::{DownloadState, DownloadStatus};
 use crate::i18n::messages;
 use crate::logic::format_bytes;
 use crate::theme::{color, current_palette, mono_font};
-use crate::ui::{directory, primary_button, secondary_button, status_block};
+use crate::ui::{directory, display_path, primary_button, secondary_button, status_block};
 
 pub(super) fn download_item(
     view: &CatalogView,
     artifact: &Artifact,
     status: &DownloadStatus,
+    version: &str,
     cx: &mut Context<CatalogView>,
 ) -> Div {
     let p = current_palette(cx);
@@ -61,7 +64,7 @@ pub(super) fn download_item(
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .mb(px(6.))
-                .child(artifact.java.clone()),
+                .child(format!("{version} · Java {}", artifact.java)),
         )
         .child(
             div()
@@ -117,16 +120,32 @@ pub(super) fn download_item(
             let install_disabled = !can_install || starting;
             let install = artifact.clone();
             let url = status.url.clone();
-            let mut row = details().child(
-                primary_button(id("install"), m.select_pack, p, install_disabled).when(
-                    !install_disabled,
-                    |button| {
-                        button.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            cx.emit(CatalogEvent::Install(install.clone()))
+            let selected = view.selected_url.as_deref() == Some(status.url.as_str());
+            let choose = if selected {
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color(p.accent))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(p.accent))
+                    .child(m.selected_tag)
+                    .into_any_element()
+            } else {
+                let choose_url = status.url.clone();
+                primary_button(id("install"), m.select_this_pack, p, install_disabled)
+                    .when(!install_disabled, |button| {
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.selected_url = Some(choose_url.clone());
+                            cx.emit(CatalogEvent::Install(install.clone()));
+                            cx.notify();
                         }))
-                    },
-                ),
-            );
+                    })
+                    .into_any_element()
+            };
+            let mut row = details().child(choose);
             if confirming {
                 let delete_url = url.clone();
                 let cancel_url = url.clone();
@@ -159,7 +178,7 @@ pub(super) fn download_item(
             }
             item = item
                 .child(message(m.download_complete))
-                .child(directory(p, status.path.clone().unwrap_or_default()).mb(px(0.)))
+                .child(directory(p, display_path(&status.path.clone().unwrap_or_default())).mb(px(0.)))
                 .child(row);
             if !can_install {
                 item = item.child(

@@ -11,15 +11,18 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     Disableable as _,
 };
-use gtnh_core::RenameRule;
+use gtnh_core::{Language, RenameRule};
 
 use super::{
-    add_form, heading, pick_paths, remove_button, rule_list, rule_row, PickKind, RulesEvent,
-    RulesProps,
+    hint, matches_query, nothing_found, pick_paths, remove_button, rule_list, rule_row,
+    search_input, search_state, small_button, toolbar, PickKind, RulesEvent, RulesProps,
 };
 use crate::i18n::messages;
 use crate::theme::{color, current_palette, mono_font};
-use crate::ui::{muted_paragraph, secondary_button, status_block};
+use crate::ui::{display_path, muted_paragraph, status_block};
+
+/// Width of the "new name" input in each row.
+const RENAME_INPUT_WIDTH: f32 = 220.;
 
 /// Last path component (`/` separated).
 pub fn file_name(path: &str) -> &str {
@@ -73,6 +76,9 @@ pub struct RenameRulesView {
     inputs: Vec<Entity<InputState>>,
     props: RulesProps,
     picking: bool,
+    search: Entity<InputState>,
+    /// Lowercase search text.
+    query: String,
     /// A name was typed since the last commit (blur / Enter), like the DOM `change` event.
     dirty: bool,
     error: Option<String>,
@@ -82,12 +88,23 @@ pub struct RenameRulesView {
 impl EventEmitter<RulesEvent> for RenameRulesView {}
 
 impl RenameRulesView {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = search_state(
+            messages(Language::Uk).search_placeholder,
+            window,
+            cx,
+            |this: &mut Self, query, cx| {
+                this.query = query;
+                cx.notify();
+            },
+        );
         Self {
             rules: Vec::new(),
             inputs: Vec::new(),
             props: RulesProps::default(),
             picking: false,
+            search,
+            query: String::new(),
             dirty: false,
             error: None,
             notice: None,
@@ -109,9 +126,20 @@ impl RenameRulesView {
         cx.notify();
     }
 
-    pub fn set_props(&mut self, props: &RulesProps, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_props(&mut self, props: &RulesProps, window: &mut Window, cx: &mut Context<Self>) {
         if &self.props == props {
             return;
+        }
+        if self.props.language != props.language {
+            let m = messages(props.language);
+            self.search.update(cx, |state, cx| {
+                state.set_placeholder(m.search_placeholder, window, cx)
+            });
+            for input in &self.inputs {
+                input.update(cx, |state, cx| {
+                    state.set_placeholder(m.rename_new_name, window, cx)
+                });
+            }
         }
         self.props = props.clone();
         cx.notify();
@@ -124,8 +152,9 @@ impl RenameRulesView {
     fn rebuild_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dirty = false;
         let mut inputs = Vec::with_capacity(self.rules.len());
+        let placeholder = messages(self.props.language).rename_new_name;
         for rule in &self.rules {
-            let input = cx.new(|cx| InputState::new(window, cx));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             input.update(cx, |state, cx| state.set_value(rule.to.clone(), window, cx));
             let path = rule.path.clone();
             cx.subscribe_in(
@@ -166,6 +195,25 @@ impl RenameRulesView {
                 cx.emit(RulesEvent::Changed);
                 cx.notify();
             }
+        }
+    }
+
+    /// Enables or disables every row matching the current search (one `Changed` event).
+    fn set_visible_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.disabled() {
+            return;
+        }
+        let query = self.query.clone();
+        let mut changed = false;
+        for rule in &mut self.rules {
+            if matches_query(&query, &rule.path) && rule.enabled != enabled {
+                rule.enabled = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.emit(RulesEvent::Changed);
+            cx.notify();
         }
     }
 
@@ -245,8 +293,33 @@ impl Render for RenameRulesView {
         let picker_disabled = disabled || self.props.source.is_empty();
 
         let mut list = rule_list();
+        let mut shown = 0;
         for (index, rule) in self.rules.iter().enumerate() {
+            if !matches_query(&self.query, &rule.path) {
+                continue;
+            }
+            shown += 1;
             let invalid = !valid_rename_target(rule);
+            let mut name = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(12.))
+                        .child(display_path(&rule.path)),
+                );
+            if invalid {
+                name = name.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(color(p.danger))
+                        .child(m.rename_invalid),
+                );
+            }
             let mut row = rule_row(p, narrow)
                 .child(
                     Checkbox::new(("rename-enabled", index))
@@ -256,18 +329,11 @@ impl Render for RenameRulesView {
                             this.set_enabled(index, *checked, cx)
                         })),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font())
-                        .text_size(px(13.))
-                        .child(rule.path.clone()),
-                )
-                .child("→");
+                .child(name)
+                .child(div().flex_shrink_0().text_color(color(p.muted)).child("→"));
             if let Some(input) = self.inputs.get(index) {
                 row = row.child(
-                    div().w(px(200.)).flex_shrink_0().child(
+                    div().w(px(RENAME_INPUT_WIDTH)).flex_shrink_0().child(
                         Input::new(input)
                             .aria_label(SharedString::from(format!(
                                 "{}: {}",
@@ -275,13 +341,16 @@ impl Render for RenameRulesView {
                             )))
                             .disabled(disabled)
                             .bg(color(p.raised))
-                            .border_color(color(p.border))
+                            .border_color(if invalid {
+                                color(p.danger)
+                            } else {
+                                color(p.border)
+                            })
                             .text_color(color(p.text))
                             .rounded(px(8.))
-                            .h(px(24.))
-                            .px(px(2.))
-                            .py(px(1.))
-                            .text_size(px(14.)),
+                            .h(px(32.))
+                            .px(px(6.))
+                            .text_size(px(13.)),
                     ),
                 );
             }
@@ -293,38 +362,49 @@ impl Render for RenameRulesView {
                     }))
                 },
             ));
-            if invalid {
-                row = row.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(color(p.danger))
-                        .child(m.rename_invalid),
-                );
-            }
             list = list.child(row);
         }
 
         let mut root = div()
             .flex()
             .flex_col()
-            .child(heading(m.rename_title))
-            .child(muted_paragraph(p, m.rename_hint))
-            .child(list)
-            .child(
-                add_form(p).child(
-                    secondary_button(
-                        "rename-add-file",
-                        format!("+ {}", m.add_file),
-                        p,
-                        picker_disabled,
+            .child(hint(p, m.rename_hint).mt(px(0.)).mb(px(10.)))
+            .child(search_input(p, &self.search))
+            .child(toolbar(
+                vec![
+                    small_button("rename-enable-all", m.enable_all, p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_visible_enabled(true, cx)
+                            }))
+                        },
+                    ),
+                    small_button("rename-disable-all", m.disable_all, p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_visible_enabled(false, cx)
+                            }))
+                        },
+                    ),
+                ],
+                vec![small_button(
+                    "rename-add-file",
+                    format!("+ {}", m.add_file),
+                    p,
+                    picker_disabled,
+                )
+                .when(!picker_disabled, |button| {
+                    button.on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.pick(window, cx)),
                     )
-                    .when(!picker_disabled, |button| {
-                        button.on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.pick(window, cx)),
-                        )
-                    }),
-                ),
-            );
+                })],
+            ));
+        if !self.query.is_empty() && shown == 0 {
+            root = root.child(nothing_found(p, m));
+        }
+        root = root.child(list);
         if let Some(error) = &self.error {
             root = root.child(status_block(p, p.danger).mt(px(8.)).child(error.clone()));
         }

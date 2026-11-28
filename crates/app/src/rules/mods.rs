@@ -3,19 +3,20 @@
 use std::path::PathBuf;
 
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, EventEmitter, FontWeight, IntoElement, Render, Window,
+    div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, FontWeight, IntoElement,
+    Render, Window,
 };
-use gpui_component::{checkbox::Checkbox, Disableable as _};
+use gpui_component::{checkbox::Checkbox, input::InputState, Disableable as _};
 use gtnh_core::mods::ModInfo;
-use gtnh_core::{ModAction, ModRule};
+use gtnh_core::{Language, ModAction, ModRule};
 
 use super::{
-    add_form, code, heading, pick_paths, remove_button, rule_list, rule_row, summary, tag,
-    PickKind, RulesEvent, RulesProps,
+    code, hint, matches_query, nothing_found, pick_paths, remove_button, rule_list, rule_row,
+    search_input, search_state, small_button, tag, toolbar, PickKind, RulesEvent, RulesProps,
 };
 use crate::i18n::messages;
 use crate::theme::{color, current_palette};
-use crate::ui::{muted_paragraph, secondary_button, status_block};
+use crate::ui::{display_path, muted_paragraph, status_block};
 
 /// Same identity: shared mod ids, or (when either side has no ids) the same file stem.
 pub fn same_mod(a: &ModRule, b: &ModRule) -> bool {
@@ -98,6 +99,9 @@ pub struct ModRulesView {
     /// `props.source` is the mods directory.
     props: RulesProps,
     picking: bool,
+    search: Entity<InputState>,
+    /// Lowercase search text.
+    query: String,
     error: Option<String>,
     notice: Option<String>,
 }
@@ -105,11 +109,22 @@ pub struct ModRulesView {
 impl EventEmitter<RulesEvent> for ModRulesView {}
 
 impl ModRulesView {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = search_state(
+            messages(Language::Uk).search_placeholder,
+            window,
+            cx,
+            |this: &mut Self, query, cx| {
+                this.query = query;
+                cx.notify();
+            },
+        );
         Self {
             mods: Vec::new(),
             props: RulesProps::default(),
             picking: false,
+            search,
+            query: String::new(),
             error: None,
             notice: None,
         }
@@ -124,9 +139,14 @@ impl ModRulesView {
         cx.notify();
     }
 
-    pub fn set_props(&mut self, props: &RulesProps, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_props(&mut self, props: &RulesProps, window: &mut Window, cx: &mut Context<Self>) {
         if &self.props == props {
             return;
+        }
+        if self.props.language != props.language {
+            let placeholder = messages(props.language).search_placeholder;
+            self.search
+                .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
         }
         self.props = props.clone();
         cx.notify();
@@ -146,6 +166,25 @@ impl ModRulesView {
                 cx.emit(RulesEvent::Changed);
                 cx.notify();
             }
+        }
+    }
+
+    /// Enables or disables every row matching the current search (one `Changed` event).
+    fn set_visible_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.disabled() {
+            return;
+        }
+        let query = self.query.clone();
+        let mut changed = false;
+        for rule in &mut self.mods {
+            if rule_matches(&query, rule) && rule.enabled != enabled {
+                rule.enabled = enabled;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.emit(RulesEvent::Changed);
+            cx.notify();
         }
     }
 
@@ -238,24 +277,28 @@ impl Render for ModRulesView {
         let m = messages(self.props.language);
         let narrow = window.viewport_size().width < px(900.);
         let disabled = self.disabled();
-        let enabled = self.mods.iter().filter(|rule| rule.enabled).count();
 
         let mut list = rule_list();
+        let mut shown = 0;
         for (index, rule) in self.mods.iter().enumerate() {
+            if !rule_matches(&self.query, rule) {
+                continue;
+            }
+            shown += 1;
             let mut main = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(2.))
                 .text_size(px(12.))
                 .child(div().font_weight(FontWeight::BOLD).child(rule.name.clone()));
             if rule.mod_ids.is_empty() {
-                main = main
-                    .child(code(format!("{}: {}", m.mod_by_name, rule.stem)))
-                    .child(div().text_color(color(p.muted)).child(m.mod_by_name_hint));
+                main = main.child(
+                    code(format!("{}: {}", m.mod_by_name, rule.stem)).text_color(color(p.muted)),
+                );
             } else {
-                main = main.child(code(rule.mod_ids.join(", ")));
+                main = main.child(code(rule.mod_ids.join(", ")).text_color(color(p.muted)));
             }
             if rule.action == ModAction::Add {
                 if let Some(file) = &rule.file {
@@ -267,30 +310,28 @@ impl Render for ModRulesView {
                             .gap(px(4.))
                             .text_color(color(p.muted))
                             .child(format!("{}:", m.mod_source_file))
-                            .child(code(file.clone()).text_color(color(p.text))),
+                            .child(code(display_path(file)).text_color(color(p.text))),
                     );
                 }
             }
-            let mut row = rule_row(p, narrow).child(
-                Checkbox::new(("mod-enabled", index))
-                    .checked(rule.enabled)
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.set_enabled(index, *checked, cx)
-                    })),
-            );
-            if !narrow {
-                row = row.child(tag(
+            let row = rule_row(p, narrow)
+                .child(
+                    Checkbox::new(("mod-enabled", index))
+                        .checked(rule.enabled)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            this.set_enabled(index, *checked, cx)
+                        })),
+                )
+                .child(main)
+                .child(tag(
                     p,
                     if rule.action == ModAction::Add {
                         m.mod_action_add
                     } else {
                         m.mod_action_remove
                     },
-                ));
-            }
-            row = row
-                .child(main)
+                ))
                 .child(remove_button(("mod-remove", index), p, disabled).when(
                     !disabled,
                     |button| {
@@ -305,31 +346,50 @@ impl Render for ModRulesView {
         let mut root = div()
             .flex()
             .flex_col()
-            .child(heading(m.my_mods))
-            .child(muted_paragraph(p, m.my_mods_hint))
-            .child(summary(m.mods_enabled, enabled, self.mods.len()))
-            .child(list)
-            .child(
-                add_form(p)
-                    .child(
-                        secondary_button("add-mod", format!("+ {}", m.add_mod), p, disabled).when(
-                            !disabled,
-                            |button| {
-                                button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.pick(ModAction::Add, window, cx)
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        secondary_button("remove-mod", format!("− {}", m.remove_mod), p, disabled)
-                            .when(!disabled, |button| {
-                                button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.pick(ModAction::Remove, window, cx)
-                                }))
-                            }),
+            .child(hint(p, m.my_mods_hint).mt(px(0.)).mb(px(10.)))
+            .child(search_input(p, &self.search))
+            .child(toolbar(
+                vec![
+                    small_button("mods-enable-all", m.enable_all, p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_visible_enabled(true, cx)
+                            }))
+                        },
                     ),
-            );
+                    small_button("mods-disable-all", m.disable_all, p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_visible_enabled(false, cx)
+                            }))
+                        },
+                    ),
+                ],
+                vec![
+                    small_button("add-mod", format!("+ {}", m.add_mod), p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.pick(ModAction::Add, window, cx)
+                            }))
+                        },
+                    ),
+                    small_button("remove-mod", format!("− {}", m.remove_mod), p, disabled).when(
+                        !disabled,
+                        |button| {
+                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.pick(ModAction::Remove, window, cx)
+                            }))
+                        },
+                    ),
+                ],
+            ));
+        if !self.query.is_empty() && shown == 0 {
+            root = root.child(nothing_found(p, m));
+        }
+        root = root.child(list);
         if let Some(error) = &self.error {
             root = root.child(
                 status_block(p, p.danger).mt(px(8.)).child(
@@ -344,6 +404,21 @@ impl Render for ModRulesView {
         }
         root
     }
+}
+
+/// Search haystack: name, mod ids, file stem and source file.
+fn rule_matches(query: &str, rule: &ModRule) -> bool {
+    query.is_empty()
+        || matches_query(
+            query,
+            &format!(
+                "{} {} {} {}",
+                rule.name,
+                rule.mod_ids.join(" "),
+                rule.stem,
+                rule.file.as_deref().unwrap_or("")
+            ),
+        )
 }
 
 #[cfg(test)]

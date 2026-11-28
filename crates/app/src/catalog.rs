@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use futures::StreamExt as _;
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FontWeight,
-    IntoElement, Render, SharedString, Window,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FontWeight, IntoElement, Render, SharedString, Window,
 };
 use gpui_component::{
     select::{SearchableVec, Select, SelectEvent, SelectState},
+    tooltip::Tooltip,
     IndexPath,
 };
 use gtnh_core::{
@@ -23,6 +24,7 @@ use crate::flow::Mode;
 use crate::i18n::{messages, Messages};
 use crate::logic::{downloads_for_artifacts, DownloadTracker};
 use crate::theme::{color, current_palette};
+use crate::rules::caption;
 use crate::ui::{muted_paragraph, secondary_button, status_block};
 
 type Items = SearchableVec<SharedString>;
@@ -57,6 +59,8 @@ pub struct CatalogView {
     confirming: HashSet<String>,
     file_errors: HashMap<String, String>,
     last_summary: String,
+    /// Archive URL of the pack chosen with "Choose this pack" (shows the "Selected" tag).
+    selected_url: Option<String>,
 }
 
 impl EventEmitter<CatalogEvent> for CatalogView {}
@@ -150,6 +154,16 @@ impl CatalogView {
             confirming: HashSet::new(),
             file_errors: HashMap::new(),
             last_summary: String::new(),
+            selected_url: None,
+        }
+    }
+
+    /// Lets the parent mark which archive is the currently chosen pack (`None` clears it).
+    #[allow(dead_code)]
+    pub fn set_selected_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
+        if self.selected_url != url {
+            self.selected_url = url;
+            cx.notify();
         }
     }
 
@@ -339,51 +353,76 @@ fn selected_row(select: &Entity<JavaSelect>, cx: &gpui::App) -> usize {
         .unwrap_or(0)
 }
 
+/// Width below which the release table falls back to stacked rows.
+const TABLE_MIN_WIDTH: f32 = 860.;
+const COL_CHANNEL: f32 = 110.;
+const COL_DATE: f32 = 110.;
+const COL_JAVA: f32 = 140.;
+const COL_ACTIONS: f32 = 200.;
+
 impl Render for CatalogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = current_palette(cx);
         let m = messages(self.props.language);
         let width = window.viewport_size().width;
-        let column = width < px(620.);
+        let column = width < px(TABLE_MIN_WIDTH);
         let mode = self.mode.as_str();
         let muted = color(p.muted);
 
         let mut root = div()
             .flex()
             .flex_col()
-            .border_1()
-            .border_color(color(p.border))
-            .rounded(px(12.))
-            .p(px(18.))
-            .mt(px(20.))
-            .font_weight(FontWeight::NORMAL)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(gpui::relative(1.2))
-                            .child(m.catalog),
+            .font_weight(FontWeight::NORMAL);
+
+        // Downloaded / in-progress archives first.
+        let mut downloads: Vec<AnyElement> = Vec::new();
+        for release in &self.releases {
+            for (artifact, status) in downloads_for_artifacts(&self.statuses, &release.artifacts, mode)
+            {
+                if status.state == DownloadState::Deleted {
+                    continue;
+                }
+                downloads.push(
+                    download_item::download_item(self, artifact, status, &release.version, cx)
+                        .into_any_element(),
+                );
+            }
+        }
+        if !downloads.is_empty() {
+            root = root
+                .child(caption(p, m.downloaded_caption).mt(px(0.)))
+                .child(div().flex().flex_col().children(downloads));
+        }
+
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .mt(px(if self.releases.is_empty() && self.error.is_none() {
+                    0.
+                } else {
+                    20.
+                }))
+                .child(caption(p, m.catalog).mt(px(0.)))
+                .child(
+                    secondary_button(
+                        "catalog-refresh",
+                        if self.busy { m.loading } else { m.refresh },
+                        p,
+                        self.busy,
                     )
-                    .child(
-                        secondary_button(
-                            "catalog-refresh",
-                            if self.busy { m.loading } else { m.refresh },
-                            p,
-                            self.busy,
-                        )
-                        .when(!self.busy, |button| {
-                            button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.refresh(window, cx)
-                            }))
-                        }),
-                    ),
-            );
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(11.))
+                    .when(!self.busy, |button| {
+                        button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.refresh(window, cx)
+                        }))
+                    }),
+                ),
+        );
         if let Some(error) = &self.error {
             root = root.child(
                 status_block(p, p.danger)
@@ -402,11 +441,38 @@ impl Render for CatalogView {
             root = root.child(div().mt(px(12.)).child(muted_paragraph(p, m.empty)));
         }
 
+        if !column && !visible.is_empty() {
+            let java_hint = SharedString::from(m.java_hint);
+            let head = |text: &'static str| div().text_size(px(10.)).text_color(muted).child(text.to_uppercase());
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .mt(px(10.))
+                    .pb(px(6.))
+                    .child(head(m.col_version).flex_1().min_w(px(120.)))
+                    .child(head(m.col_channel).w(px(COL_CHANNEL)).flex_shrink_0())
+                    .child(head(m.col_date).w(px(COL_DATE)).flex_shrink_0())
+                    .child(
+                        head(m.col_java)
+                            .id("java-header")
+                            .w(px(COL_JAVA))
+                            .flex_shrink_0()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(java_hint.clone()).build(window, cx)
+                            }),
+                    )
+                    .child(div().w(px(COL_ACTIONS)).flex_shrink_0()),
+            );
+        }
+
         let mut list = div()
             .id("release-list")
             .flex()
             .flex_col()
-            .mt(px(12.))
+            .mt(px(if column { 10. } else { 0. }))
             .mb(px(12.))
             .max_h(px(360.))
             .overflow_y_scroll();
@@ -419,32 +485,29 @@ impl Render for CatalogView {
             let select = self.selects.get(&release.version);
             let index = select.map(|s| selected_row(s, cx)).unwrap_or(0);
             let artifact = artifacts.get(index).or(artifacts.first()).copied();
-            let jobs = downloads_for_artifacts(&self.statuses, &release.artifacts, mode);
 
-            let mut actions = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                // Wrapping only where the CSS caps the width (taffy mis-sizes wrapped rows).
-                .when(width < px(740.), |d| d.flex_wrap())
-                .when(width >= px(740.), |d| d.flex_none())
-                .when(!column, |d| d.justify_end())
-                .when(width < px(740.) && !column, |d| d.max_w(px(180.)));
+            let java_select = select.map(|select| {
+                div().flex_shrink_0().w(px(COL_JAVA)).child(
+                    Select::new(select)
+                        .bg(color(p.raised))
+                        .border_color(color(p.border))
+                        .text_color(color(p.text))
+                        .rounded(px(8.))
+                        .w(px(COL_JAVA))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .py(px(6.))
+                        .text_size(px(11.)),
+                )
+            });
+
+            let mut actions = div().flex().items_center().gap(px(8.)).justify_end();
+            actions = if column {
+                actions.flex_wrap()
+            } else {
+                actions.w(px(COL_ACTIONS)).flex_shrink_0()
+            };
             if let Some(artifact) = artifact {
-                if let Some(select) = select {
-                    actions = actions.child(
-                        Select::new(select)
-                            .bg(color(p.raised))
-                            .border_color(color(p.border))
-                            .text_color(color(p.text))
-                            .rounded(px(8.))
-                            .w(px(110.))
-                            .h(px(28.))
-                            .px(px(6.))
-                            .py(px(6.))
-                            .text_size(px(11.)),
-                    );
-                }
                 let running = self
                     .statuses
                     .iter()
@@ -474,56 +537,62 @@ impl Render for CatalogView {
                     .text_color(muted)
                     .cursor_pointer()
                     .hover(move |s| s.text_color(color(p.text)))
-                    .child(format!("{} ↗", m.release_page))
+                    .child(format!("{} ↗", m.notes_short))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_release(page_url.clone(), cx)
                     })),
             );
 
-            let main = div()
-                .flex()
-                .justify_between()
-                .gap(px(16.))
-                .map(|d| {
-                    if column {
-                        d.flex_col()
-                    } else if width < px(740.) {
-                        d.items_start()
-                    } else {
-                        d.items_center()
-                    }
-                })
-                .child(
-                    div()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(release.version.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .mt(px(9.))
-                                .child(crate::rules::tag(
-                                    p,
-                                    if release.channel == Channel::Stable {
-                                        m.stable
-                                    } else {
-                                        m.beta_label
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(muted)
-                                        .child(release.date.clone()),
-                                ),
-                        ),
-                )
-                .child(actions);
+            let channel = crate::rules::tag(
+                p,
+                if release.channel == Channel::Stable {
+                    m.stable
+                } else {
+                    m.beta_label
+                },
+            );
+            let version = div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(release.version.clone());
+            let date = div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child(release.date.clone());
+
+            let main = if column {
+                let mut controls = div().flex().flex_wrap().items_center().gap(px(8.));
+                if let Some(java_select) = java_select {
+                    controls = controls
+                        .child(div().text_size(px(11.)).text_color(muted).child(m.col_java))
+                        .child(java_select);
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(version)
+                            .child(channel)
+                            .child(date),
+                    )
+                    .child(controls)
+                    .child(actions)
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w(px(120.)).child(version))
+                    .child(div().w(px(COL_CHANNEL)).flex_shrink_0().child(channel))
+                    .child(div().w(px(COL_DATE)).flex_shrink_0().child(date))
+                    .child(div().w(px(COL_JAVA)).flex_shrink_0().children(java_select))
+                    .child(actions)
+            };
 
             let mut article = div()
                 .id(ElementId::from(SharedString::from(format!(
@@ -533,20 +602,17 @@ impl Render for CatalogView {
                 .flex_col()
                 .border_t_1()
                 .border_color(color(p.border))
-                .px(px(4.))
-                .py(px(16.))
+                .px(px(12.))
+                .py(px(8.))
+                .min_h(px(44.))
                 .child(main);
-            for (job_artifact, status) in &jobs {
-                article =
-                    article.child(download_item::download_item(self, job_artifact, status, cx));
-            }
             if let Some(artifact) = artifact {
                 if let Some(error) = self
                     .file_errors
                     .get(&artifact.url)
                     .filter(|e| !e.is_empty())
                 {
-                    if !jobs.iter().any(|(_, s)| s.url == artifact.url) {
+                    if !self.statuses.iter().any(|s| s.url == artifact.url) {
                         article = article.child(
                             status_block(p, p.danger)
                                 .mt(px(12.))
