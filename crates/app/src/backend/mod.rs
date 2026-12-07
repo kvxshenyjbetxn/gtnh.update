@@ -81,12 +81,18 @@ pub struct BackendGlobal(pub Arc<Backend>);
 impl gpui::Global for BackendGlobal {}
 
 impl Backend {
-    /// Computes the config dir (`<config>/app.gtnh.updater`), runs the startup work and sets the
+    /// Uses the executable's own folder as the config dir (portable mode; falls back to
+    /// `<config>/app.gtnh.updater` if it cannot be determined), runs the startup work and sets the
     /// [`BackendGlobal`].
     pub fn init(cx: &mut gpui::App) {
-        let directory = dirs::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("app.gtnh.updater");
+        let directory = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("app.gtnh.updater")
+            });
         cx.set_global(BackendGlobal(Arc::new(Backend::new(directory))));
     }
     pub fn get(cx: &gpui::App) -> Arc<Backend> {
